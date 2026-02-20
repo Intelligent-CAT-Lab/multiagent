@@ -1,0 +1,87 @@
+# PLAgent Default Configuration
+# This file contains the default settings for PLAgent.
+# Override these settings by creating your own config file.
+
+# Cost Limits
+max_cost_per_instance: 2.0  # Maximum cost in USD per instance
+
+# Model Configuration
+model:
+  name: claude-sonnet-4-20250514
+  provider: anthropic
+  temperature: 0.0
+  max_tokens: 4096
+  input_cost_per_1m: 3.00   # USD per 1M input tokens
+  output_cost_per_1m: 15.00  # USD per 1M output tokens
+
+# Context Window Management (SWE-agent style)
+context_window:
+  enable_sliding_window: true  # Enable sliding window context management
+  enable_prompt_caching: true  # Enable Anthropic prompt caching for system/plan
+  summarization_threshold: 0.85  # Trigger summarization at 85% context usage
+  min_recent_turns: 3  # Keep at least this many recent turns
+  target_tokens_after_summary: 0.6  # Target 60% usage after summarization
+
+# Planner Agent Configuration
+planner:
+  enabled: true
+  max_steps: 5
+  temperature: 0.8  # Higher temperature for diverse plans
+  max_refinements: 2  # Number of plan refinement iterations
+  use_multi_attempt: false  # Generate multiple plan candidates
+  n_attempts: 3  # Number of attempts if multi-attempt enabled
+
+# Localizer Agent Configuration
+localizer:
+  enabled: true
+  max_steps: 10
+  temperature: 0.0
+  skip_on_high_feasibility: true  # Skip if feasibility >= threshold
+  feasibility_threshold: 0.7
+  enable_sliding_window: true
+  enable_prompt_caching: true
+
+# Reproducer Agent Configuration
+reproducer:
+  enabled: true
+  max_steps: 10
+  temperature: 0.3  # Lower temperature for precise scripts
+  run_regression_tests: true
+  regression_tests_file: regression_tests/tests.json
+  enable_sliding_window: true
+  enable_prompt_caching: true
+
+# Patch Editor Agent Configuration
+patch_editor:
+  enabled: true
+  max_steps: 20
+  temperature: 0.0
+  generate_unified_diff: true
+  enable_sliding_window: true
+  enable_prompt_caching: true
+  min_recent_turns: 4  # Keep more turns for patch editor (needs edit context)
+
+# Docker Configuration
+docker:
+  timeout: 600  # seconds
+  image_prefix: swebench
+  use_shared_container: true  # Share container between agents
+  cleanup_on_exit: true
+
+# Logging Configuration
+logging:
+  log_dir: logs
+  save_jsonl: true  # Save detailed JSON logs
+  save_text: true   # Save text logs
+  track_costs: true  # Track and log API costs
+  verbose: false
+
+# Instance Configuration
+instances_type: swe_bench  # swe_bench or file
+instances_subset: lite     # lite, verified, full, multimodal
+instances_split: dev       # dev or test
+
+# Output Configuration
+output_dir: trajectories
+save_predictions: true   # Save SWE-bench compatible predictions
+save_trajectory: true    # Save full execution trajectory
