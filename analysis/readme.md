@@ -2,7 +2,6 @@
 
 ## Manual Evaluation of Generated Plans vs Gold Patches
 
-## Goal
 For each of the 24 instances in `all_instance_plans.json`, we want to compare the generated plans against the gold patch from SWE-bench Verified dataset to assess plan quality.
 
 ## Data
