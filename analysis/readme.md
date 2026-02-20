@@ -14,7 +14,7 @@ For each instance, we may check the plans against the gold diff, e.g.,
 
 | Metric | Scale | What to check |
 |--------|-------|---------------|
-| **Correct File?** | Yes / No | Does the plan mention all file(s) modified in the gold patch? |
-| **Correct Function?** | Yes / No | Does the plan mention all function(s) changed in the gold patch? |
+| **Correct File?** | Yes / Partial / No | Does the plan mention all file(s) modified in the gold patch? |
+| **Correct Function?** | Yes / Partial / No | Does the plan mention all function(s) changed in the gold patch? |
 | **Correct Fix Direction?** | Yes / Partial / No | Does the plan's described fix match the spirit of the gold patch? |
 | more   | ...  |                |
