@@ -1,6 +1,6 @@
 # iCAT-Agent: Multi-Agent System for Automated Software Engineering
 
-[under construction]
+[Our code is currently being refactored. Thanks for your patience.]
 
 ## Roles
 
