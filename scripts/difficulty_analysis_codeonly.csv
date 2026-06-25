@@ -1,0 +1,5 @@
+system,1 file_resolved,1 file_total,1 file_pct,2-3 files_resolved,2-3 files_total,2-3 files_pct,4+ files_resolved,4+ files_total,4+ files_pct,total_resolved,total_count,total_pct
+ours_cc_gpt54,74,110,67.3,173,247,70.0,200,373,53.6,447,730,61.2
+icat_gpt54,82,110,74.5,186,247,75.3,224,373,60.1,492,730,67.4
+icat_claudesonnet45,79,110,71.8,171,247,69.2,203,373,54.4,453,730,62.1
+sweagent_claudesonnet45,53,110,48.2,123,247,49.8,143,373,38.3,319,730,43.7
