@@ -1,6 +1,6 @@
-# iCAT-Agent: Multi-Agent System for Automated Software Engineering
+# iCAT-Agent
 
-[Our code is currently being refactored. Thanks for your patience.]
+[The paper is currently under review and code is being refactored. Thanks for your patience.]
 
 ## Roles
 
@@ -12,6 +12,7 @@
 ## Setup
 
 - Python 3.10
+- Linux platform
 - Set up:
 ```
 export OPENROUTER_API_KEY=[KEY]
@@ -21,22 +22,26 @@ pip install -r requirements.txt
 ## Directory Structure
 
 ```
-agent/
-  src/                              # Source code
-    main.py                         
-    agent/                          # Agent implementations
-      base_agent.py                 # Base agent class
-      patch_editor_agent.py         # Patch editing agent
-      reproducer_agent.py           # Validation agent
-      localizer_agent.py            # Explorer agent
-      docker_env.py                 
-      tools.py                      
-      utils.py                      
-    config/
-      prompts.yaml                  # Agent system prompts (some embedding prompts are in graph nodes and added during execution dynamically)
-    graph/
-      graph_builder.py              
-```
+agent/src/
+    main.py                       
+    config/prompts.yaml           # agent prompts
+    graph/graph_builder.py        # LangGraph graph builder
+    agent/
+      base_agent.py               
+      patch_editor_agent.py       # patch editor
+      reproducer_agent.py         # validation agent
+      localizer_agent.py          # explorer/localizer
+      repo_utility_agent.py
+      docker_env.py               
+      tools.py                    # agent tools (view/edit/run/...)
+      context_window.py           # prompt-cache strategy
+      utils.py                    
+    run/
+      batch_instances.py          
+      common.py   
+
+  tests/  # mock tests       
+  ```
 
 ## Trajectory Files
 
@@ -51,14 +56,32 @@ Each instance directory in `trajs/` contains:
 ## Usage
 
 ```bash
-# Run on a single instance
-python main.py --swe-bench pro --split test --instance <instance_id> \
-  --triage-sequential --model "openrouter/openai/gpt-5.4" --max-cost 3.0
-
-# Key arguments
---swe-bench {lite,verified,pro}   # Dataset
---triage-sequential               # Localizer runs first if needed
---model MODEL                     # LLM model identifier
---max-cost FLOAT                  # Cost budget per instance (USD)
---logdir DIR                      # Output directory
+cd agent/src
+python main.py \
+  --swe-bench pro --split test \
+  --instance <instance_id> \
+  --model "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0" \
+  --triage-sequential \
+  --max-cost 3.0 \
+  --last-n-observations 0 --truncate-view \
+  --logdir ../../logs_myrun
 ```
+
+### Key arguments
+
+| Flag | Setting | Meaning |
+|------|---------|---------|
+| `--swe-bench {verified,pro,}` | `lite` | Dataset subset|
+| `--instance ID` | *required* | Instance to run, e.g. `astropy__astropy-13033` |
+| `--split {dev,test}` | `test` | Dataset split |
+| `--model PROVIDER:MODEL` | `openai:gpt-5-mini` | LLM (e.g. `openrouter/...`, `anthropic:...`) |
+| `--max-cost FLOAT` | `3.0` | USD budget per instance |
+| `--logdir DIR` | `logs` | Output directory |
+| `--triage` | off | One fast LLM triage call, no tool-based planning (fastest) |
+| `--triage-sequential` | on | First run issue quality checker, then run localizer first only if localization is unknown |
+| `--triage-sequential-always` | off | Always run localizer first, then editor + reproducer |
+| `--no-plan` | off | Disable planners; agents explore on their own |
+| `--shared-plan` | off | One shared exploration pass, three plan-generation calls |
+| `--last-n-observations N` | `0` | Keep only the last N tool observations verbatim (`0` = disabled/no elision) |
+| `--truncate-view` | on | Truncate `view_file` at 10K chars (first 5K + last 5K) |
+
