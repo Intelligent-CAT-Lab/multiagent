@@ -1,13 +1,3 @@
-# agent/context_window.py
-"""
-Sliding Window and Prompt Caching support for PLAgent agents.
-
-Features:
-1. Sliding Window: Manages message history by keeping recent turns and summarizing old ones
-2. Prompt Caching: Uses Anthropic's cache_control for caching system prompts and plans
-
-Inspired by SWE-agent's context management approach.
-"""
 from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -24,32 +14,27 @@ from langchain_core.messages import (
 )
 
 
-# Default context window sizes for different models
+# context window sizes for different models
 MODEL_CONTEXT_LIMITS = {
-    "claude-sonnet-4-20250514": 200000,
-    "claude-opus-4-20250514": 200000,
-    "claude-3-5-sonnet-20241022": 200000,
-    "claude-3-opus-20240229": 200000,
-    "claude-3-sonnet-20240229": 200000,
-    "claude-3-haiku-20240307": 200000,
-    "gpt-4": 8192,
+    "claude-sonnet-4-5": 200000,
+    "claude-opus-4": 200000,
+    "claude-3-haiku": 200000,
     "gpt-4-turbo": 128000,
-    "gpt-4o": 128000,
-    "gpt-4o-mini": 128000,
+    "gpt-5-mini": 1000000,
     "default": 100000,
 }
 
-# Reserve tokens for output
+# reserve tokens for output
 OUTPUT_RESERVE_TOKENS = 4096
 
-# Minimum tokens to keep in working window (excluding system/plan)
+# minimun tokens to keep in working window (excluding system/plan)
 MIN_WORKING_WINDOW_TOKENS = 20000
 
 
 class MessageType(Enum):
     """Types of messages for context management."""
-    SYSTEM = "system"          # System prompt - always cached, never trimmed
-    PLAN = "plan"              # Plan injection - cached, never trimmed
+    SYSTEM = "system"          # System prompt, always cached, never trimmed
+    PLAN = "plan"              # Plan injection, cached, never trimmed
     INTERACTION = "interaction"  # Regular conversation turns
     TOOL_RESULT = "tool_result"  # Tool call results
     SUMMARY = "summary"        # Summarized old interactions
@@ -90,7 +75,11 @@ class WindowConfig:
     enable_prompt_caching: bool = True
 
     # Model name for token counting
-    model_name: str = "claude-sonnet-4-20250514"
+    model_name: str = "gpt-5-mini"
+
+    # Keep only the last N tool observations verbatim; older ones get elided.
+    # Set to 0 to disable. Inspired by SWE-agent's LastNObservations.
+    last_n_observations: int = 0
 
 
 class SlidingWindowManager:
@@ -107,7 +96,7 @@ class SlidingWindowManager:
     def __init__(
         self,
         config: Optional[WindowConfig] = None,
-        model_name: str = "claude-sonnet-4-20250514",
+        model_name: str = "gpt-5-mini",
         summarizer_model: Optional[Any] = None,
     ):
         self.config = config or WindowConfig()
@@ -123,17 +112,17 @@ class SlidingWindowManager:
         self.interactions: List[ManagedMessage] = []
         self.summaries: List[ManagedMessage] = []
 
-        # Turn tracking
+        # tuerns tracking
         self.current_turn = 0
 
-        # Token tracking
+        # token tracking
         self.total_tokens = 0
         self.pinned_tokens = 0  # System + Plan tokens
 
-        # Summarizer model (for generating summaries of old context)
+        # summarizer model (for generating summaries of old context)
         self.summarizer_model = summarizer_model
 
-        # Statistics
+        # statistics
         self.stats = {
             "summarizations_performed": 0,
             "turns_summarized": 0,
@@ -162,6 +151,7 @@ class SlidingWindowManager:
             return litellm.utils.token_counter(text=text, model=self.model_name)
         except Exception:
             # Fallback: rough estimate (4 chars per token)
+            self.logger.debug(f"token_counter failed for {self.model_name}; using char/4 estimate", exc_info=True)
             return len(text) // 4
 
     def _count_message_tokens(self, message: BaseMessage) -> int:
@@ -309,11 +299,11 @@ class SlidingWindowManager:
             self.logger.debug("No turns available to summarize")
             return
 
-        # Generate summary of old turns
+        # summary of old turns
         summary_text = self._generate_summary(turns_to_summarize)
 
         if summary_text:
-            # Create summary message
+            # create summary message
             summary_msg = HumanMessage(content=f"[SUMMARY OF PREVIOUS STEPS]\n{summary_text}\n[END SUMMARY]")
             summary_token_count = self._count_message_tokens(summary_msg)
 
@@ -321,19 +311,19 @@ class SlidingWindowManager:
                 message=summary_msg,
                 msg_type=MessageType.SUMMARY,
                 token_count=summary_token_count,
-                can_trim=False,  # Don't trim summaries
+                can_trim=False,  # don't trim summaries
             )
 
             self.summaries.append(managed_summary)
 
-            # Remove summarized interactions
+            # remove summarized interactions
             summarized_turn_nums = {t[0] for t in turns_to_summarize}
             self.interactions = [
                 m for m in self.interactions
                 if m.turn_number not in summarized_turn_nums
             ]
 
-            # Update stats
+            # update stats
             self.stats["summarizations_performed"] += 1
             self.stats["turns_summarized"] += len(turns_to_summarize)
             self.stats["tokens_saved"] += tokens_in_old_turns - summary_token_count
@@ -357,7 +347,7 @@ class SlidingWindowManager:
                 role = msg.message.__class__.__name__.replace("Message", "")
                 content = msg.message.content
                 if isinstance(content, str):
-                    # Truncate very long content
+                    #  very long content, truncate
                     if len(content) > 1000:
                         content = content[:500] + "\n...[truncated]...\n" + content[-200:]
                     turn_text += f"  {role}: {content}\n"
@@ -365,7 +355,7 @@ class SlidingWindowManager:
 
         full_text = "\n".join(turns_text)
 
-        # If we have a summarizer model, use it
+        # test, not used in the end
         if self.summarizer_model:
             try:
                 summary_prompt = f"""Summarize the following agent interaction history concisely.
@@ -392,14 +382,13 @@ Provide a concise summary (max 300 words):"""
             for msg in msgs:
                 content = msg.message.content if isinstance(msg.message.content, str) else str(msg.message.content)
 
-                # Extract key information based on message type
+                # key information based on message type
                 if isinstance(msg.message, ToolMessage):
-                    # For tool results, extract file paths and key findings
+                    # tool results, extract file paths and key findings
                     lines = content.split('\n')[:3]
                     if lines:
                         summary_parts.append(f"Step {turn_num} tool result: {lines[0][:100]}")
                 elif isinstance(msg.message, AIMessage):
-                    # For AI messages, extract the main action/decision
                     if "FINAL:" in content or "DONE:" in content:
                         summary_parts.append(f"Step {turn_num}: {content[:200]}")
                     elif len(content) < 200:
@@ -410,35 +399,258 @@ Provide a concise summary (max 300 words):"""
 
         return f"Completed {len(turns_to_summarize)} exploration steps."
 
+    def _is_anthropic_model(self) -> bool:
+        """Check if the current model is an Anthropic model (direct or via OpenRouter)."""
+        return "claude" in self.model_name.lower() or "anthropic" in self.model_name.lower()
+
+    def _cache_strategy(self) -> str:
+        """Prompt-cache strategy for the current model's provider.
+        - marker: OpenRouter → Anthropic. langchain's ChatOpenAI strips the cache_control field during serialization, so we use a text marker
+          (CACHE_CONTROL_MARKER) that a request hook in agent/utils re-injects as a real cache_control field on the wire.
+        - field : direct Anthropic (anthropic:*). langchain-anthropic forwards real cache_control blocks, so we set the field and add NO marker
+          (the marker would be dead text that wastes tokens and is never stripped).
+        - cachepoint: Bedrock (bedrock:* / bedrock_converse:*). The Converse API silently ignores cache_control fields; it expects a separate
+          {"cachePoint": {"type": "default"}} content block appended after the text to cache. Without this, nothing caches and every turn pays the
+          full growing context.
+        - none  : OpenAI (automatic caching, so no cache_control needed) or any other provider, or caching disabled.
+        """
+        if not self.config.enable_prompt_caching:
+            return "none"
+        name = self.model_name.lower()
+        is_anthropic = "claude" in name or "anthropic" in name
+        if name.startswith("bedrock"):
+            return "cachepoint" if is_anthropic else "none"
+        if name.startswith("openrouter/"):
+            return "marker" if is_anthropic else "none"
+        if is_anthropic:
+            return "field"
+        return "none"
+
+    def _set_cache_control(self, message: BaseMessage, strategy: str = "field") -> None:
+        """Add a prompt-cache breakpoint to a message's content.
+
+        - 'cachepoint' (Bedrock): append a {"cachePoint": {"type": "default"}} block after the content, the Converse API's native cache marker.
+        - 'field'/'marker' (Anthropic direct / OpenRouter): set the real `cache_control` field. For 'marker' also embed the text marker that the
+          agent/utils request hook converts back into cache_control on the wire (ChatOpenAI strips the field otherwise). On the direct Anthropic path
+          the field is forwarded as-is, so no marker is added.
+        """
+        content = message.content
+
+        if strategy == "cachepoint":
+            if isinstance(content, str):
+                if content.strip():
+                    message.content = [
+                        {"type": "text", "text": content},
+                        {"cachePoint": {"type": "default"}},
+                    ]
+            elif isinstance(content, list):
+                has_text = any(isinstance(b, dict) and str(b.get("text", "")).strip()
+                               for b in content)
+                already = content and isinstance(content[-1], dict) and "cachePoint" in content[-1]
+                if has_text and not already:
+                    message.content = list(content) + [{"cachePoint": {"type": "default"}}]
+            return
+
+        use_marker = strategy == "marker"
+        marker_prefix = ""
+        if use_marker:
+            from .utils import CACHE_CONTROL_MARKER
+            marker_prefix = CACHE_CONTROL_MARKER + " "
+
+        if isinstance(content, str):
+            text = (marker_prefix + content).rstrip() if marker_prefix else content
+            message.content = [
+                {"type": "text",
+                 "text": text,
+                 "cache_control": {"type": "ephemeral"}}
+            ]
+        elif isinstance(content, list):
+            if content and isinstance(content[-1], dict):
+                last = content[-1]
+                last["cache_control"] = {"type": "ephemeral"}
+                if use_marker:
+                    from .utils import CACHE_CONTROL_MARKER
+                    txt = last.get("text")
+                    if isinstance(txt, str) and CACHE_CONTROL_MARKER not in txt:
+                        last["text"] = (CACHE_CONTROL_MARKER + " " + txt).rstrip()
+
+    def _clear_cache_control(self, message: BaseMessage) -> None:
+        """Remove cache_control from a message's content."""
+        content = message.content
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict):
+                    block.pop("cache_control", None)
+            # Simplify back to string if it was originally a string
+            if len(content) == 1 and isinstance(content[0], dict) and content[0].get("type") == "text":
+                keys = set(content[0].keys())
+                if keys == {"type", "text"}:
+                    message.content = content[0]["text"]
+
+    def _elide_old_observations(self, interactions: List[ManagedMessage]) -> List[ManagedMessage]:
+        """Replace old tool observations and corresponding messages with short placeholders.
+
+        Keeps the last N tool results verbatim along with their paired AI messages.
+        For older turns:
+        - ToolMessage content is replaced with "Old observation: (X lines omitted)"
+        - AIMessage reasoning content is replaced with a short placeholder,
+          but tool_calls are kept intact so tool_call_id pairing still works.
+
+        Inspired by SWE-agent's LastNObservations, extended to trim AI-side history
+        that otherwise accumulates without bound.
+        """
+        n = self.config.last_n_observations
+        if n <= 0:
+            return interactions  # disabled
+
+        # Find indices of all tool result messages
+        tool_indices = [
+            i for i, m in enumerate(interactions)
+            if m.msg_type == MessageType.TOOL_RESULT
+        ]
+
+        if len(tool_indices) <= n:
+            return interactions  # not enough to elide
+
+        # Cutoff: keep the last N tool results AND the AI message that precedes each.
+        # Walk back from the first kept tool to include its paired AI turn so
+        # kept observations still have coherent reasoning + tool_call context.
+        first_kept_tool_idx = tool_indices[-n]
+        first_kept_idx = first_kept_tool_idx
+        j = first_kept_tool_idx - 1
+        while j >= 0 and isinstance(interactions[j].message, AIMessage):
+            first_kept_idx = j
+            j -= 1
+        elided_tool_count = sum(1 for i in tool_indices if i < first_kept_idx)
+
+        from copy import deepcopy
+        result = []
+        ai_elided = 0
+        for i, managed in enumerate(interactions):
+            if i >= first_kept_idx:
+                result.append(managed)
+                continue
+            msg = managed.message
+            if managed.msg_type == MessageType.TOOL_RESULT:
+                content = msg.content
+                n_lines = (content if isinstance(content, str) else str(content)).count('\n') + 1
+                elided = deepcopy(managed)
+                elided.message = ToolMessage(
+                    content=f"Old observation: ({n_lines} lines omitted)",
+                    tool_call_id=getattr(msg, 'tool_call_id', 'unknown'),
+                )
+                elided.token_count = 10
+                result.append(elided)
+            elif isinstance(msg, AIMessage):
+                tool_calls = getattr(msg, 'tool_calls', None) or []
+                if tool_calls:
+                    tool_name = tool_calls[0].get('name') if isinstance(tool_calls[0], dict) else getattr(tool_calls[0], 'name', 'tool')
+                    placeholder = f"[Old AI turn: {tool_name} call, reasoning omitted]"
+                else:
+                    placeholder = "[Old AI turn: reasoning omitted]"
+                elided = deepcopy(managed)
+                elided.message = AIMessage(content=placeholder, tool_calls=tool_calls)
+                elided.token_count = 10
+                result.append(elided)
+                ai_elided += 1
+            else:
+                result.append(managed)
+
+        self.logger.info(
+            f"[Elision] Eliding {elided_tool_count} of {len(tool_indices)} tool observations "
+            f"and {ai_elided} AI turns (keeping last {n} turns)"
+        )
+        return result
+
     def get_messages(self) -> List[BaseMessage]:
         """
         Get all messages in the correct order for the LLM.
 
-        Returns messages in order:
-        1. System message
-        2. Plan message
-        3. Any summaries of old interactions
-        4. Recent interactions
+        For Anthropic models, adds cache_control breakpoints:
+        - System, Plan message (always cached, stable across all turns)
+        - Last 2 user/tool messages (cache the conversation prefix up to recent turns)
+
+        optinally, follows SWE-agent's approach: the entire prefix before the last 2 user messages is cached, so each new turn only pays for the new content.
         """
+        from copy import deepcopy
+
         messages = []
+        cache_strategy = self._cache_strategy()
+        add_cache = cache_strategy in ("field", "marker", "cachepoint")
 
         if self.system_message:
-            messages.append(self.system_message.message)
+            msg = deepcopy(self.system_message.message) if add_cache else self.system_message.message
+            if add_cache:
+                self._set_cache_control(msg, cache_strategy)
+            messages.append(msg)
 
         if self.plan_message:
-            messages.append(self.plan_message.message)
+            msg = deepcopy(self.plan_message.message) if add_cache else self.plan_message.message
+            if add_cache:
+                self._set_cache_control(msg, cache_strategy)
+            messages.append(msg)
 
         for summary in self.summaries:
             messages.append(summary.message)
 
-        for interaction in self.interactions:
+        # Elide old tool observations (keep last N verbatim, replace older ones)
+        elided_interactions = self._elide_old_observations(self.interactions)
+        for interaction in elided_interactions:
             messages.append(interaction.message)
+
+        # Anthropic prompt-cache placement.
+        #
+        # Anthropic allows up to 4 cache breakpoints. Each breakpoint creates a
+        # cache for the entire prefix up to that point. On a later request,
+        # Anthropic reuses cached prefixes whose content matches exactly.
+        #
+        # We place breakpoints to maximise reuse:
+        #   1. system   — never changes across the run.
+        #   2. plan     — never changes after planning is done.
+        #   3. "frozen" — anchored to a position that's been stable for >=1 turn,
+        #                 advances every CACHE_FREEZE_STEP turns. The cache
+        #                 written here lives long enough to be hit by many
+        #                 subsequent turns.
+        #   4. last     — current-tail breakpoint. Writes a cache that next turn
+        #                 can match against (same content, with appended new msgs).
+        if add_cache and messages:
+            from copy import deepcopy as _deepcopy
+
+            # Clear any stale cache_control, cachePoint blocks, AND the smuggled
+            # marker from previous get_messages() runs so we don't accumulate them.
+            from .utils import CACHE_CONTROL_MARKER as _MARKER
+            for msg in messages:
+                if isinstance(msg.content, list):
+                    # Drop stale Bedrock cachePoint blocks (else they pile up and
+                    # blow past the 4-checkpoint limit).
+                    msg.content = [b for b in msg.content
+                                   if not (isinstance(b, dict) and "cachePoint" in b)]
+                    for block in msg.content:
+                        if isinstance(block, dict):
+                            block.pop("cache_control", None)
+                            t = block.get("text")
+                            if isinstance(t, str) and _MARKER in t:
+                                block["text"] = t.replace(_MARKER, "").lstrip()
+
+            # 1+2: system + plan (first 2 entries in messages list).
+            for msg in messages[:2]:
+                self._set_cache_control(msg, cache_strategy)
+
+            # 3: tail breakpoint on the very last message (next turn will hit it).
+            # NOTE: only 4 cache_control blocks total are allowed by Anthropic.
+            # Reserve 1 slot for tool cache (set by enable_anthropic_tool_caching),
+            # so we use only system + plan + tail = 3 from messages.
+            if messages:
+                if isinstance(messages[-1].content, str):
+                    messages[-1] = _deepcopy(messages[-1])
+                self._set_cache_control(messages[-1], cache_strategy)
 
         return messages
 
+    # DEPRECATED
     def get_messages_for_anthropic(self) -> Tuple[str, List[Dict[str, Any]]]:
         """
-        Get messages formatted for Anthropic API with cache control.
+        [DEPRECATED] Get messages formatted for Anthropic API with cache control.
 
         Returns:
             Tuple of (system_prompt, messages_list) where messages_list
@@ -521,9 +733,10 @@ Provide a concise summary (max 300 words):"""
         self._update_total_tokens()
 
 
+# DEPRECATED  superseded by SlidingWindowManager.get_messages cache logic); Still exported from agent/__init__.py.
 class PromptCacheManager:
     """
-    Manages prompt caching for Anthropic models.
+    [DEPRECATED] Manages prompt caching for Anthropic models.
 
     Anthropic's prompt caching allows caching the first parts of a prompt
     that don't change between requests, reducing costs and latency.
@@ -622,11 +835,12 @@ class PromptCacheManager:
 
 
 def create_window_manager(
-    model_name: str = "claude-sonnet-4-20250514",
+    model_name: str = "gpt-5-mini",
     enable_prompt_caching: bool = True,
     summarization_threshold: float = 0.85,
     min_recent_turns: int = 3,
     summarizer_model: Optional[Any] = None,
+    last_n_observations: int = 0,
 ) -> SlidingWindowManager:
     """
     Factory function to create a properly configured SlidingWindowManager.
@@ -637,6 +851,7 @@ def create_window_manager(
         summarization_threshold: When to trigger summarization (0-1)
         min_recent_turns: Minimum recent turns to keep
         summarizer_model: Optional LLM for generating summaries
+        last_n_observations: Keep only last N tool observations verbatim (0=disabled)
 
     Returns:
         Configured SlidingWindowManager instance
@@ -646,6 +861,7 @@ def create_window_manager(
         summarization_threshold=summarization_threshold,
         min_recent_turns=min_recent_turns,
         model_name=model_name.replace("anthropic:", ""),
+        last_n_observations=last_n_observations,
     )
 
     return SlidingWindowManager(

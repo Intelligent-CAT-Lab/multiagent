@@ -1,14 +1,10 @@
-# agent/prompt_loader.py
 """
-Prompt Loader - Loads and renders prompts from YAML configuration.
-
-This module provides utilities to:
-1. Load prompts from config/prompts.yaml
-2. Render prompts with Jinja2 templating
-3. Cache prompts for performance
+1. Load prompts from config/prompts.yaml, and render prompts
+2. Cache prompts for performance
 """
 from __future__ import annotations
 import os
+import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -24,7 +20,6 @@ except ImportError:
 
 log = logging.getLogger("PromptLoader")
 
-# Default prompts file path
 DEFAULT_PROMPTS_FILE = Path(__file__).parent.parent / "config" / "prompts.yaml"
 
 
@@ -44,9 +39,8 @@ class PromptLoader:
         """
         Initialize the prompt loader.
 
-        Args:
-            prompts_file: Path to the YAML file containing prompts.
-                         Defaults to config/prompts.yaml
+        prompts_file: Path to the YAML file containing prompts.
+        Defaults to config/prompts.yaml
         """
         self.prompts_file = prompts_file or DEFAULT_PROMPTS_FILE
         self._prompts: Optional[Dict[str, Any]] = None
@@ -168,7 +162,6 @@ class PromptLoader:
         return list(agent_prompts.keys())
 
 
-# Convenience functions for quick access
 _default_loader: Optional[PromptLoader] = None
 
 
@@ -238,21 +231,6 @@ def get_analyze_issue_prompt(prompt_key: str = "system_prompt", **kwargs) -> Opt
     return get_prompt("analyze_issue", prompt_key, **kwargs)
 
 
-def get_buggy_function_identifier_prompt(prompt_key: str = "system_prompt", **kwargs) -> Optional[str]:
-    """Get a buggy function identifier prompt. Deprecated — use get_analyze_issue_prompt()."""
-    return get_prompt("analyze_issue", prompt_key, **kwargs)
-
-
-def get_unified_planner_prompt(prompt_key: str = "system_prompt", **kwargs) -> Optional[str]:
-    """Get a unified planner prompt. Deprecated — use role-specific planner prompts."""
-    return get_prompt("unified_planner", prompt_key, **kwargs)
-
-
-def get_self_planner_prompt(prompt_key: str = "localizer_prompt", **kwargs) -> Optional[str]:
-    """Get a self-planner agent prompt. Deprecated — use get_unified_planner_prompt()."""
-    return get_prompt("unified_planner", prompt_key, **kwargs)
-
-
 def get_localizer_planner_prompt(prompt_key: str = "system_prompt", **kwargs) -> Optional[str]:
     """Get a localizer planner prompt (role-specific planner for localizer)."""
     return get_prompt("localizer_planner", prompt_key, **kwargs)
@@ -271,3 +249,43 @@ def get_reproducer_planner_prompt(prompt_key: str = "system_prompt", **kwargs) -
 def get_plan_evaluation_prompt(prompt_key: str = "quality_prompt", **kwargs) -> Optional[str]:
     """Get a plan evaluation prompt (quality_prompt, alignment_prompt, or refinement_prompt)."""
     return get_prompt("plan_evaluation", prompt_key, **kwargs)
+
+
+def build_plan_message(
+    get_prompt_fn,
+    plan,
+    initial_message: str,
+    *,
+    plan_key: str = "plan_injection",
+    no_plan_key: str = "no_plan_message",
+    missing_label: str = "plan_injection",
+) -> str:
+    """Render an agent's plan block and join it to the initial message.
+
+    Centralizes the plan-JSON parsing previously duplicated across agents:
+    if a plan is present, parse it as JSON and render the structured
+    ``plan_key`` template; on JSON/type errors fall back to ``{plan_key}_raw``;
+    if there is no plan, use ``no_plan_key``.
+
+   get_prompt_fn: an agent-specific prompt getter (e.g. get_reproducer_prompt).
+    plan: the plan as a JSON string or dict (or falsy for no plan).
+    initial_message: the agent's initial message, prepended to the block.
+    plan_key/no_plan_key: prompt keys to render.
+    missing_label: used in the error if the plan template is missing
+            (e.g. "patch_editor.plan_injection").
+
+    Returns:
+        ``initial_message + "\\n\\n" + <plan-or-no-plan block>``.
+    """
+    if plan:
+        try:
+            plan_obj = json.loads(plan) if isinstance(plan, str) else plan
+            block = get_prompt_fn(plan_key, **plan_obj)
+        except (ValueError, TypeError, AttributeError):
+            raw_key = plan_key + "_raw" if not plan_key.endswith("_raw") else plan_key
+            block = get_prompt_fn(raw_key, plan=plan)
+        if not block:
+            raise ValueError(f"Missing {missing_label} in prompts.yaml")
+    else:
+        block = get_prompt_fn(no_plan_key) or ""
+    return initial_message + "\n\n" + block

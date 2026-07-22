@@ -8,25 +8,10 @@ logger = logging.getLogger(__name__)
 
 
 def get_swebench_image_name(instance_id: str, image_name: str = None) -> str:
-    """
-    Get the SWE-bench Docker image name for an instance.
-
-    Following SWE-agent's convention (sweagent/run/batch_instances.py:171-178):
-    - If image_name is provided in the instance data, use it directly
-    - Otherwise, construct it from instance_id using the _1776_ convention
-
-    Args:
-        instance_id: SWE-bench instance ID (e.g., 'astropy__astropy-13033')
-        image_name: Optional pre-specified image name from instance data
-
-    Returns:
-        Docker image name (e.g., 'swebench/sweb.eval.x86_64.astropy_1776_astropy-13033:latest')
-    """
     if image_name is not None:
-        # Use the provided image name directly (some datasets include this)
+        # use the provided image name directly
         return image_name
 
-    # Docker doesn't allow double underscore, so we replace them with a magic token
     # This follows SWE-agent's convention: iid.replace("__", "_1776_")
     id_docker_compatible = instance_id.replace("__", "_1776_")
     return f"swebench/sweb.eval.x86_64.{id_docker_compatible}:latest".lower()
@@ -34,16 +19,13 @@ def get_swebench_image_name(instance_id: str, image_name: str = None) -> str:
 
 class DockerEnvironment:
     """
-    Manages a Docker container for running commands in a SWE-bench environment.
-
     The container has the repository pre-cloned at /testbed with all dependencies installed.
     Commands are automatically run with the 'testbed' conda environment activated.
     """
-
-    # Conda activation prefix for swebench containers
+    
     CONDA_ACTIVATE = "source /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed && "
 
-    def __init__(self, instance_id: str, timeout: int = 300, image_name: str = None):
+    def __init__(self, instance_id: str, timeout: int = 300, image_name: str = None, repo_path: str = None):
         """
         Initialize Docker environment for an instance.
 
@@ -52,12 +34,15 @@ class DockerEnvironment:
             timeout: Default timeout for commands in seconds
             image_name: Optional pre-specified Docker image name (if not provided,
                         it will be constructed from instance_id following SWE-agent convention)
+            repo_path: Root path of the repo inside the container (/testbed for SWE-bench, /app for Pro)
         """
         self.instance_id = instance_id
         self.image_name = get_swebench_image_name(instance_id, image_name)
         self.container_id: Optional[str] = None
         self.timeout = timeout
-        self.repo_path = "/testbed"  # Standard path in swebench images
+        self.repo_path = repo_path or "/testbed"  # /testbed for SWE-bench, /app for Pro
+        # Pro images don't use conda
+        self.use_conda = (self.repo_path != "/app")
 
     def start(self) -> bool:
         """
@@ -67,31 +52,44 @@ class DockerEnvironment:
             True if container started successfully, False otherwise
         """
         try:
-            # Pull image if not present
-            logger.info(f"[Docker] Pulling image: {self.image_name}")
-            pull_result = subprocess.run(
-                ["docker", "pull", self.image_name],
+            # Check if image exists locally first, then pull if not
+            inspect_result = subprocess.run(
+                ["docker", "image", "inspect", self.image_name],
                 capture_output=True,
                 text=True,
-                timeout=600
+                timeout=30
             )
-            if pull_result.returncode != 0:
-                logger.error(f"[Docker] Failed to pull image: {pull_result.stderr}")
-                return False
+            if inspect_result.returncode == 0:
+                logger.info(f"[Docker] Image found locally: {self.image_name}")
+            else:
+                logger.info(f"[Docker] Pulling image: {self.image_name}")
+                pull_result = subprocess.run(
+                    ["docker", "pull", self.image_name],
+                    capture_output=True,
+                    text=True,
+                    timeout=600
+                )
+                if pull_result.returncode != 0:
+                    logger.error(f"[Docker] Failed to pull image: {pull_result.stderr}")
+                    return False
 
             # Start container in detached mode
+            # --entrypoint="" overrides image ENTRYPOINT (e.g. /bin/bash in
+            # jefzda/sweap-images for SWE-bench Pro) so that the keep-alive
+            # command runs directly instead of being misinterpreted by bash.
             logger.info(f"[Docker] Starting container for {self.instance_id}")
             run_result = subprocess.run(
                 [
                     "docker", "run", "-d",
                     "--platform", "linux/amd64",
+                    "--entrypoint", "",
                     "-w", self.repo_path,
                     self.image_name,
                     "tail", "-f", "/dev/null"  # Keep container running
                 ],
                 capture_output=True,
                 text=True,
-                timeout=60
+                timeout=300
             )
 
             if run_result.returncode != 0:
@@ -144,7 +142,7 @@ class DockerEnvironment:
         timeout = timeout or self.timeout
         workdir = workdir or self.repo_path
 
-        if activate_conda:
+        if activate_conda and self.use_conda:
             full_command = f"{self.CONDA_ACTIVATE}{command}"
         else:
             full_command = command
@@ -199,7 +197,7 @@ class DockerEnvironment:
         workdir = workdir or self.repo_path
 
         # Prepend conda activation to ensure proper environment
-        if activate_conda:
+        if activate_conda and self.use_conda:
             full_command = f"{self.CONDA_ACTIVATE}{command}"
         else:
             full_command = command

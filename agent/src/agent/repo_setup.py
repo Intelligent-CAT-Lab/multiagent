@@ -1,4 +1,3 @@
-# agent/repo_utility_agent.py
 from __future__ import annotations
 import subprocess
 import os
@@ -6,16 +5,17 @@ import logging
 from pathlib import Path
 from langchain_core.tools import tool
 
-class RepoUtilityAgent:
+class RepoSetup:
     """
-    Agent responsible for cloning the repository, checking out the commit,
-    and preparing the repository structure and file list.
+    Helper that clones the repository, checks out the commit, and prepares
+    the repository structure and file list. Not an LLM agent — deterministic
+    git plumbing only.
     """
     def __init__(self, repo_url: str, commit: str, workdir: str):
         self.repo_url = repo_url
         self.commit = commit
         self.repo_path = Path(workdir) / Path(repo_url).name.replace("/", "_")
-        self.log = logging.getLogger("RepoUtilityAgent")
+        self.log = logging.getLogger("RepoSetup")
 
     @tool
     def clone_repo(repo_url: str, dest: str):
@@ -58,9 +58,7 @@ class RepoUtilityAgent:
     def run(self) -> dict:
         """
         Clone the repository, checkout the commit, and return repo metadata.
-
-        Returns:
-            dict with keys: repo_path, repo_files, repo_structure
+        Returns dict with keys: repo_path, repo_files, repo_structure
         """
         url = self.repo_url
         dest = str(self.repo_path)
@@ -72,17 +70,17 @@ class RepoUtilityAgent:
         # clone if not exists
         if not (Path(dest) / ".git").exists():
             self.log.info(f"Cloning {url} to {dest}")
-            RepoUtilityAgent.clone_repo.invoke({"repo_url": url, "dest": dest})
+            RepoSetup.clone_repo.invoke({"repo_url": url, "dest": dest})
         else:
             self.log.info(f"Repository already exists at {dest}")
 
         # Checkout the specific commit
         self.log.info(f"Checking out commit {self.commit}")
-        RepoUtilityAgent.checkout_commit.invoke({"repo_path": dest, "commit": self.commit})
+        RepoSetup.checkout_commit.invoke({"repo_path": dest, "commit": self.commit})
 
         # List files and build structure
         self.log.info("Building repository structure")
-        files = RepoUtilityAgent.list_files.invoke({"repo_path": dest})
+        files = RepoSetup.list_files.invoke({"repo_path": dest})
         struct = self.build_structure(files)
 
         self.log.info(f"Repository prepared: {len(files)} files")
