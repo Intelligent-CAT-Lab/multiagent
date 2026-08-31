@@ -18,3 +18,4 @@ tree-sitter-go==0.25.0
 swebench==4.1.0
 matplotlib==3.10.7
 networkx==3.4.2
+pytest==9.1.1

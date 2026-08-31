@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 from langchain_core.messages import HumanMessage, ToolMessage
-from .utils import DetailedLogger, invoke_with_cache_fallback
+from .utils import DetailedLogger
 from .docker_env import DockerEnvironment
 from .context_sharing import SharedContextManager, AgentMessageBus
 from .context_window import create_window_manager
@@ -187,7 +187,7 @@ class BaseAgent:
             messages = self._get_current_messages()
         messages = self._sanitize_messages(messages)
         try:
-            resp = invoke_with_cache_fallback(self.model_with_tools, messages, self.logger)
+            resp = self.model_with_tools.invoke(messages)
             self._consecutive_llm_errors = 0
             return resp
         except Exception as e:

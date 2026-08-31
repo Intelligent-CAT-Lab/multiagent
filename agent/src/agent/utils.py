@@ -200,13 +200,9 @@ def enable_anthropic_tool_caching(bound_model, model_name: str):
     For OpenRouter (langchain ChatOpenAI), langchain serialization strips the  top-level `cache_control` field on tool dicts. We also embed the
     CACHE_CONTROL_MARKER inside the last tool's description; the request hook etects it and re-adds top-level cache_control.
 
-    This is OpenRouter/Anthropic-direct machinery ONLY. On Bedrock there is no request hook to strip CACHE_CONTROL_MARKER, so the marker string would be
-    sent verbatim inside a tool description and the `cache_control` field would malform the Converse toolSpec, both confuse the model into emitting tool
-    calls as <invoke> XML text instead of native toolUse blocks, which then makes Converse return empty responses. So we no-op for Bedrock (its tool caching, if any, goes through cachePoint markers on the messages, not the tool defs).
+    This is OpenRouter/Anthropic-direct machinery ONLY.
     """
     if not ("anthropic" in model_name.lower() or "claude" in model_name.lower()):
-        return bound_model
-    if model_name.lower().startswith("bedrock"):
         return bound_model
     try:
         kwargs = getattr(bound_model, 'kwargs', None)
@@ -297,17 +293,6 @@ def create_chat_model(model_name: str, **kwargs):
     from langchain.chat_models import init_chat_model
     if model_name.startswith("openai:"):
         kwargs.setdefault("store", True)
-    elif model_name.startswith("bedrock"):
-        # Force the Bedrock *Converse* API. The legacy Invoke API (ChatBedrock,
-        # selected by the bare `bedrock:` prefix) drops tool-call arguments for
-        # Anthropic models in langchain-aws — tool_calls arrive with args={} —
-        # which breaks this entirely tool-driven harness. `bedrock_converse:`
-        # routes to ChatBedrockConverse, which parses tool inputs correctly.
-        # Also: Bedrock rejects `extra_headers` on the request (its prompt
-        # caching uses in-body cachePoint markers, not anthropic-beta headers),
-        # so we skip the Anthropic-direct header injection below.
-        if model_name.startswith("bedrock:"):
-            model_name = "bedrock_converse:" + model_name[len("bedrock:"):]
     elif model_name.startswith("anthropic:") or "claude" in model_name.lower():
         # Enable prompt caching for Anthropic models
         extra_headers = kwargs.pop("extra_headers", {})
@@ -315,43 +300,6 @@ def create_chat_model(model_name: str, **kwargs):
         kwargs.setdefault("model_kwargs", {})
         kwargs["model_kwargs"]["extra_headers"] = extra_headers
     return init_chat_model(model_name, **kwargs)
-
-
-def _strip_cache_markers(messages) -> None:
-    """Remove Bedrock cachePoint blocks and cache_control fields in place."""
-    for m in messages:
-        c = getattr(m, "content", None)
-        if isinstance(c, list):
-            new = []
-            for b in c:
-                if isinstance(b, dict):
-                    if "cachePoint" in b:
-                        continue  # drop the standalone cachePoint block
-                    b.pop("cache_control", None)
-                new.append(b)
-            m.content = new
-
-
-def invoke_with_cache_fallback(model, messages, logger=None):
-    """Invoke a chat model, retrying once without prompt-cache markers if Bedrock
-    rejects an invalid cache point.
-
-    Bedrock Converse requires a minimum cacheable span per cachePoint; a tiny
-    tail turn (or an empty message) can leave a cachePoint with 'nothing available
-    to cache', which raises a ValidationException that would otherwise kill the
-    agent mid-run. On that specific error we strip the cache markers and retry so
-    the turn still completes (just uncached).
-    """
-    try:
-        return model.invoke(messages)
-    except Exception as e:
-        msg = str(e).lower()
-        if "nothing available to cache" not in msg and "invalid cache point" not in msg:
-            raise
-        if logger:
-            logger.warning("Bedrock rejected a cache point; retrying without prompt cache")
-        _strip_cache_markers(messages)
-        return model.invoke(messages)
 
 
 # --- Cost Limit Exceptions ---
@@ -524,7 +472,7 @@ class CostTracker:
             cost = _cost_from_litellm_response(usage_dict, model)
         else:
             # Fallback: build a minimal usage dict from what we have. Include the
-            # cache token counts (Bedrock/Converse reports these via
+            # cache token counts (some providers report these via
             # usage_metadata.input_token_details, not response_metadata.usage) so
             # litellm discounts cache_read tokens instead of pricing the full
             # prompt at the input rate. input_tokens already includes the cached

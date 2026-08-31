@@ -4,7 +4,7 @@ import time
 import logging
 from typing import Any, Dict, List, Optional
 from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage
-from .utils import DetailedLogger, create_chat_model, enable_anthropic_tool_caching, invoke_with_cache_fallback, llm_text
+from .utils import DetailedLogger, create_chat_model, enable_anthropic_tool_caching, llm_text
 from .docker_env import DockerEnvironment
 from .context_sharing import SharedContextManager, AgentMessageBus
 from .prompt_loader import get_patch_editor_prompt, build_plan_message
@@ -795,7 +795,7 @@ class PatchEditorAgent:
             try:
                 from .base_agent import BaseAgent
                 current_messages = BaseAgent._sanitize_messages(current_messages)
-                resp = invoke_with_cache_fallback(self.model_with_tools, current_messages, self.logger)
+                resp = self.model_with_tools.invoke(current_messages)
 
                 # Log the LLM interaction
                 response_text = llm_text(resp)

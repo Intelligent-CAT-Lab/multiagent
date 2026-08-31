@@ -61,11 +61,11 @@ def run_instance(
     no_plan: bool = False,
     shared_plan: bool = False,
     triage: bool = False,
-    triage_sequential: bool = False,
+    triage_sequential: bool = True,
     triage_sequential_always: bool = False,
     swe_bench_subset: str = "lite",
     last_n_observations: int = 0,
-    truncate_view: bool = False,
+    truncate_view: bool = True,
 ):
     """
     Run each single SWE-bench instance.
@@ -269,7 +269,7 @@ def parse_args():
     parser.add_argument(
         "--split",
         type=str,
-        default="dev",
+        default="test",
         choices=["dev", "test"],
         help="Dataset split (for --swe-bench)",
     )
@@ -291,8 +291,8 @@ def parse_args():
     parser.add_argument(
         "--max-cost",
         type=float,
-        default=2.0,
-        help="Maximum cost per instance in USD (default: $2.00)",
+        default=3.0,
+        help="Maximum cost per instance in USD (default: $3.00)",
     )
 
     parser.add_argument(
@@ -317,9 +317,10 @@ def parse_args():
     )
     parser.add_argument(
         "--triage-sequential",
-        action="store_true",
-        default=False,
-        help="Triage + sequential: if localization unknown, run localizer first then editor+reproducer",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Triage + sequential: if localization unknown, run localizer first then editor+reproducer "
+             "(default: on, unless another mode flag is given; disable with --no-triage-sequential)",
     )
     parser.add_argument(
         "--triage-sequential-always",
@@ -330,17 +331,29 @@ def parse_args():
     parser.add_argument(
         "--last-n-observations",
         type=int,
-        default=5,
-        help="Elide old tool observations, keeping only the last N verbatim (0=disabled)",
+        default=0,
+        help="Elide old tool observations, keeping only the last N verbatim (default: 0=disabled)",
     )
     parser.add_argument(
         "--truncate-view",
-        action="store_true",
-        default=False,
-        help="Truncate view_file output at 10K chars (first 5K + last 5K)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Truncate view_file output at 10K chars (first 5K + last 5K) "
+             "(default: on; disable with --no-truncate-view)",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    # --triage-sequential is the default mode, but an explicitly requested mode wins.
+    if args.triage_sequential is None:
+        args.triage_sequential = not (
+            args.no_plan
+            or args.shared_plan
+            or args.triage
+            or args.triage_sequential_always
+        )
+
+    return args
 
 
 def _verify_environment():

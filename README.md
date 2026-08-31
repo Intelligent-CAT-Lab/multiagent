@@ -15,8 +15,18 @@
 - Linux platform
 - Set up:
 ```
-export OPENROUTER_API_KEY=[KEY]
-pip install -r requirements.txt 
+export OPENROUTER_API_KEY=[KEY]   # for openrouter/... models
+pip install -r requirements.txt
+```
+
+Credentials depend on the `--model` provider: `openrouter/...` reads `OPENROUTER_API_KEY`,
+and `openai:...` / `anthropic:...` read their own provider keys.
+
+Docker must be running: agent-generated tests execute inside SWE-bench container images.
+
+Run the mock tests (no containers, no LLM calls) from the repository root:
+```
+pytest
 ```
 
 ## Directory Structure
@@ -31,14 +41,14 @@ agent/src/
       patch_editor_agent.py       # patch editor
       reproducer_agent.py         # validation agent
       localizer_agent.py          # explorer/localizer
-      repo_utility_agent.py
+      repo_setup.py               # repo checkout/setup helpers
       docker_env.py               
       tools.py                    # agent tools (view/edit/run/...)
       context_window.py           # prompt-cache strategy
       utils.py                    
     run/
-      batch_instances.py          
-      common.py   
+      batch_instances.py          # dataset loading (load_instances)
+      common.py                   # prediction/trajectory saving
 
   tests/  # mock tests       
   ```
@@ -60,7 +70,7 @@ cd agent/src
 python main.py \
   --swe-bench pro --split test \
   --instance <instance_id> \
-  --model "bedrock:us.anthropic.claude-sonnet-4-5-20250929-v1:0" \
+  --model "openrouter/anthropic/claude-sonnet-4.5" \
   --triage-sequential \
   --max-cost 3.0 \
   --last-n-observations 0 --truncate-view \

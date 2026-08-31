@@ -409,17 +409,12 @@ Provide a concise summary (max 300 words):"""
           (CACHE_CONTROL_MARKER) that a request hook in agent/utils re-injects as a real cache_control field on the wire.
         - field : direct Anthropic (anthropic:*). langchain-anthropic forwards real cache_control blocks, so we set the field and add NO marker
           (the marker would be dead text that wastes tokens and is never stripped).
-        - cachepoint: Bedrock (bedrock:* / bedrock_converse:*). The Converse API silently ignores cache_control fields; it expects a separate
-          {"cachePoint": {"type": "default"}} content block appended after the text to cache. Without this, nothing caches and every turn pays the
-          full growing context.
         - none  : OpenAI (automatic caching, so no cache_control needed) or any other provider, or caching disabled.
         """
         if not self.config.enable_prompt_caching:
             return "none"
         name = self.model_name.lower()
         is_anthropic = "claude" in name or "anthropic" in name
-        if name.startswith("bedrock"):
-            return "cachepoint" if is_anthropic else "none"
         if name.startswith("openrouter/"):
             return "marker" if is_anthropic else "none"
         if is_anthropic:
@@ -429,27 +424,11 @@ Provide a concise summary (max 300 words):"""
     def _set_cache_control(self, message: BaseMessage, strategy: str = "field") -> None:
         """Add a prompt-cache breakpoint to a message's content.
 
-        - 'cachepoint' (Bedrock): append a {"cachePoint": {"type": "default"}} block after the content, the Converse API's native cache marker.
         - 'field'/'marker' (Anthropic direct / OpenRouter): set the real `cache_control` field. For 'marker' also embed the text marker that the
           agent/utils request hook converts back into cache_control on the wire (ChatOpenAI strips the field otherwise). On the direct Anthropic path
           the field is forwarded as-is, so no marker is added.
         """
         content = message.content
-
-        if strategy == "cachepoint":
-            if isinstance(content, str):
-                if content.strip():
-                    message.content = [
-                        {"type": "text", "text": content},
-                        {"cachePoint": {"type": "default"}},
-                    ]
-            elif isinstance(content, list):
-                has_text = any(isinstance(b, dict) and str(b.get("text", "")).strip()
-                               for b in content)
-                already = content and isinstance(content[-1], dict) and "cachePoint" in content[-1]
-                if has_text and not already:
-                    message.content = list(content) + [{"cachePoint": {"type": "default"}}]
-            return
 
         use_marker = strategy == "marker"
         marker_prefix = ""
@@ -576,7 +555,7 @@ Provide a concise summary (max 300 words):"""
 
         messages = []
         cache_strategy = self._cache_strategy()
-        add_cache = cache_strategy in ("field", "marker", "cachepoint")
+        add_cache = cache_strategy in ("field", "marker")
 
         if self.system_message:
             msg = deepcopy(self.system_message.message) if add_cache else self.system_message.message
@@ -616,15 +595,11 @@ Provide a concise summary (max 300 words):"""
         if add_cache and messages:
             from copy import deepcopy as _deepcopy
 
-            # Clear any stale cache_control, cachePoint blocks, AND the smuggled
-            # marker from previous get_messages() runs so we don't accumulate them.
+            # Clear any stale cache_control fields AND the smuggled marker from
+            # previous get_messages() runs so we don't accumulate them.
             from .utils import CACHE_CONTROL_MARKER as _MARKER
             for msg in messages:
                 if isinstance(msg.content, list):
-                    # Drop stale Bedrock cachePoint blocks (else they pile up and
-                    # blow past the 4-checkpoint limit).
-                    msg.content = [b for b in msg.content
-                                   if not (isinstance(b, dict) and "cachePoint" in b)]
                     for block in msg.content:
                         if isinstance(block, dict):
                             block.pop("cache_control", None)
