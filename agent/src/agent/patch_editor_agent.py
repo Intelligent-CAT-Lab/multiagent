@@ -10,6 +10,7 @@ from .context_sharing import SharedContextManager, AgentMessageBus
 from .prompt_loader import get_patch_editor_prompt, build_plan_message
 from .context_window import SlidingWindowManager, create_window_manager
 from .tools import (
+    make_create_file,
     make_list_dir, make_view_file, make_view_symbol, make_view_outline,
     make_edit_file, make_search_replace, make_grep_content,
     make_trace_call_chain,
@@ -311,6 +312,7 @@ class PatchEditorAgent:
         self.list_dir = make_list_dir(self.docker_env)
         self.view_file = make_view_file(self.docker_env, max_lines_cap=100, truncate_output=self.truncate_view)
         self.edit_file = make_edit_file(self.docker_env)
+        self.create_file = make_create_file(self.docker_env)
         self.search_replace = make_search_replace(self.docker_env)
         self.view_symbol = make_view_symbol(self.docker_env)
         self.view_outline = make_view_outline(self.docker_env)
@@ -323,7 +325,7 @@ class PatchEditorAgent:
         )
         self.check_findings = make_check_findings(self.message_bus, agent_name="patch_editor")
 
-        all_tools = [self.list_dir, self.view_file, self.edit_file, self.search_replace, self.view_symbol, self.view_outline, self.grep_content, self.trace_call_chain, self.share_findings, self.check_findings]
+        all_tools = [self.list_dir, self.view_file, self.edit_file, self.create_file, self.search_replace, self.view_symbol, self.view_outline, self.grep_content, self.trace_call_chain, self.share_findings, self.check_findings]
         self.model_with_tools = enable_anthropic_tool_caching(
             self.model.bind_tools(all_tools), self.model_name
         )
@@ -403,6 +405,7 @@ class PatchEditorAgent:
                 self.list_dir.name: self.list_dir,
                 self.view_file.name: self.view_file,
                 self.edit_file.name: self.edit_file,
+                self.create_file.name: self.create_file,
                 self.search_replace.name: self.search_replace,
                 self.view_symbol.name: self.view_symbol,
                 self.view_outline.name: self.view_outline,

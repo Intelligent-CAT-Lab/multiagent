@@ -718,6 +718,59 @@ def _compact_diff(old_lines, new_lines, start_line):
     return "\n".join(diff)
 
 
+def make_create_file(docker_env):
+    """Create a create_file tool for adding NEW files to the repository."""
+    @tool
+    def create_file(path: str, content: str) -> str:
+        """Create a NEW file with the given content. Use this when the fix requires
+        adding a file that does not exist yet (new module, new helper, new test
+        fixture). To modify an existing file use edit_file or search_replace instead.
+
+        Parent directories are created automatically, and the file is registered with
+        git so it appears in the final patch.
+
+        Args:
+            path: File path relative to repo root (e.g. "pkg/util/retry.go")
+            content: Full contents of the new file
+        """
+        if (err := _require_docker(docker_env)):
+            return err
+        import shlex, posixpath
+        full_path = normalize_docker_path(path, docker_env.repo_path)
+
+        rc, out, _ = docker_env.run_command(
+            f"test -e {shlex.quote(full_path)} && echo 'exists' || echo 'notfound'"
+        )
+        if out.strip() == "exists":
+            return (f"[ERROR] File already exists: {path}. "
+                    f"Use edit_file or search_replace to modify it.")
+
+        parent = posixpath.dirname(full_path)
+        if parent:
+            rc, _, stderr = docker_env.run_command(f"mkdir -p {shlex.quote(parent)}")
+            if rc != 0:
+                return f"[ERROR] Could not create directory {parent}: {stderr}"
+
+        err = _write_file_base64(docker_env, full_path, content)
+        if err:
+            return err
+
+        # Register with git (intent-to-add) so `git diff` includes the new file in
+        # the final patch — untracked files are invisible to `git diff`.
+        rc, _, stderr = docker_env.run_command(
+            f"cd {shlex.quote(docker_env.repo_path)} && git add -N {shlex.quote(path)}"
+        )
+        git_note = "" if rc == 0 else f"\n[WARNING] git add -N failed: {stderr.strip()[:200]}"
+
+        syn = _syntax_check(docker_env, full_path)
+        msg = f"Created {path} ({len(content.splitlines())} lines)"
+        if syn:
+            msg += f"\n{syn}"
+        return msg + git_note
+
+    return create_file
+
+
 def make_edit_file(docker_env):
     """Create an edit_file tool using line-range replacement."""
     @tool
@@ -1077,7 +1130,7 @@ def make_trace_call_chain(docker_env):
     # AST-based tracing script — runs entirely inside Docker in one command.
     # Parses all .py files once, builds an index, then traces recursively.
     _TRACE_SCRIPT = r'''
-import ast, os, json, sys
+import ast, os, json, sys, re
 from collections import defaultdict
 
 MAX_DEPTH = 5
@@ -1111,10 +1164,71 @@ class CallVisitor(ast.NodeVisitor):
                 self.calls.add(kw.value.id)
         self.generic_visit(node)
 
+# --- Non-Python indexing (regex based; no third-party deps inside the container) ---
+# Go:   func Name(...) / func (r *T) Name(...)
+# JS/TS: function Name(...) / const Name = (...) => / class methods Name(...) {
+# Java:  modifiers ReturnType Name(...) {
+_GO_DEF = re.compile(r'^func\s*(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(', re.M)
+_JS_DEF = re.compile(
+    r'^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\('
+    r'|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>)'
+    r'|^\s{2,}(?:async\s+)?(?:static\s+)?([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{', re.M)
+_JAVA_DEF = re.compile(
+    r'^\s*(?:public|private|protected|static|final|synchronized|abstract|native|\s)+'
+    r'[\w<>\[\],.?\s]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*\{', re.M)
+_CALL_RE = re.compile(r'\b([A-Za-z_$][\w$]*)\s*\(')
+_CALL_STOP = {
+    'if','for','while','switch','catch','return','func','go','defer','make','new','len','cap',
+    'append','copy','delete','panic','recover','print','println','string','int','int32','int64',
+    'float64','bool','byte','rune','error','map','chan','range','select','case','typeof','void',
+    'function','class','const','let','var','await','async','yield','throw','super','this',
+    'require','import','export','constructor','Number','String','Boolean','Array','Object',
+    'Promise','Error','Math','JSON','console','set','get','try','else','do','with','in','of',
+}
+
+def _index_regex(source, rel_path, def_re):
+    """Index a non-Python source file by regex.
+
+    A function's body is approximated as the span from its definition line to the
+    next definition line. This is coarse but sufficient for call-graph hints.
+    """
+    lines = source.splitlines()
+    defs = []
+    for m in def_re.finditer(source):
+        name = next((g for g in m.groups() if g), None)
+        if not name or name in _CALL_STOP:
+            continue
+        lineno = source.count('\n', 0, m.start()) + 1
+        defs.append((name, lineno))
+    if not defs:
+        return
+    for idx, (name, lineno) in enumerate(defs):
+        # Body spans from the definition line itself (single-line bodies are common
+        # in JS/TS) up to the line before the next definition.
+        end = defs[idx + 1][1] - 1 if idx + 1 < len(defs) else len(lines)
+        body = '\n'.join(lines[lineno - 1:end])
+        func_defs[name].append((rel_path, lineno))
+        callees = {c for c in _CALL_RE.findall(body) if c not in _CALL_STOP and c != name}
+        func_callees[(name, rel_path)] = sorted(callees)
+        for c in callees:
+            func_callers[c].add((name, rel_path))
+
 def index_file(filepath, rel_path):
     try:
         with open(filepath, 'r', errors='replace') as f:
             source = f.read()
+    except:
+        return
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext == '.go':
+        return _index_regex(source, rel_path, _GO_DEF)
+    if ext in ('.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx'):
+        return _index_regex(source, rel_path, _JS_DEF)
+    if ext == '.java':
+        return _index_regex(source, rel_path, _JAVA_DEF)
+    if ext != '.py':
+        return
+    try:
         tree = ast.parse(source, filename=filepath)
     except:
         return
@@ -1163,7 +1277,7 @@ for root, dirs, files in os.walk(_REPO_ROOT):
     dirs[:] = [d for d in dirs if d not in ('.git', '__pycache__', '.tox', 'node_modules', '.eggs')
                and 'test' not in d.lower()]
     for fname in files:
-        if fname.endswith(('.py', '.java', '.js', '.ts', '.go', '.rs')) and 'test' not in fname.lower():
+        if fname.endswith(('.py', '.java', '.js', '.jsx', '.mjs', '.cjs', '.ts', '.tsx', '.go')) and 'test' not in fname.lower():
             full = os.path.join(root, fname)
             rel = os.path.relpath(full, _REPO_ROOT)
             index_file(full, rel)
