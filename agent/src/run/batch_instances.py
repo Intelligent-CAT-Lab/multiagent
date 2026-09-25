@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ast
+import json
 import logging
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
@@ -9,6 +11,8 @@ log = logging.getLogger("run.batch_instances")
 # Public SWE-bench Pro dataset + the DockerHub registry that hosts its images.
 _PRO_DATASET = "ScaleAI/SWE-bench_Pro"
 _PRO_PARQUET = "data/test-00000-of-00001.parquet"
+# Pin the dataset revision used by all runs so far; upstream later moved the parquet
+_PRO_REVISION = "7ab5114912baf22bb098818e604c02fe7ad2c11f"
 _PRO_IMAGE_REGISTRY = "jefzda/sweap-images"  # tag == row['dockerhub_tag']
 
 
@@ -32,7 +36,7 @@ def _load_pro_dataframe():
     from huggingface_hub import hf_hub_download
     import pyarrow.parquet as pq
 
-    path = hf_hub_download(_PRO_DATASET, _PRO_PARQUET, repo_type="dataset")
+    path = hf_hub_download(_PRO_DATASET, _PRO_PARQUET, repo_type="dataset", revision=_PRO_REVISION)
     log.info(f"[load_instances] Loaded Pro parquet: {path}")
     return pq.read_table(path).to_pandas()
 
@@ -40,13 +44,28 @@ def _load_pro_dataframe():
 def _row_to_instance_dict(row) -> Dict[str, Any]:
     """Map a Pro dataset row to the instance dict the graph consumes.
 
-    The graph (graph_builder._get_instance_setup_commands) treats Pro specially:
-    `before_repo_set_cmd` is eval-only and skipped during agent setup, and
-    repo_path is /app. We pass the image directly via `image_key`.
+    Pro images need no agent setup and use repo_path /app. We pass the image
+    directly via `image_key`.
     """
     def _as_list(v):
+        # Pro ships fail_to_pass / pass_to_pass / selected_test_files_to_run as
+        # encoded strings, not arrays. list() on a str yields one entry per
+        # character, so decode strings before falling back to list(). Encoding is
+        # inconsistent across columns: some are JSON (double quotes), others are
+        # Python reprs (single quotes), so try both.
         if v is None:
             return []
+        if isinstance(v, str):
+            v = v.strip()
+            if not v:
+                return []
+            for decoder in (json.loads, ast.literal_eval):
+                try:
+                    decoded = decoder(v)
+                except (ValueError, SyntaxError):
+                    continue
+                return decoded if isinstance(decoded, list) else [decoded]
+            return [v]
         try:
             return list(v)
         except TypeError:
@@ -89,7 +108,6 @@ def _row_to_instance_dict(row) -> Dict[str, Any]:
         # Pro images live on DockerHub under jefzda/sweap-images:<dockerhub_tag>.
         "image_key": f"{_PRO_IMAGE_REGISTRY}:{dockerhub_tag}",
         "dockerhub_tag": dockerhub_tag,
-        "before_repo_set_cmd": str(row.get("before_repo_set_cmd", "") or ""),
         "selected_test_files_to_run": _as_list(row.get("selected_test_files_to_run")),
         "fail_to_pass": _as_list(row.get("fail_to_pass")),
         "pass_to_pass": _as_list(row.get("pass_to_pass")),

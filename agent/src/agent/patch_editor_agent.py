@@ -39,7 +39,11 @@ class PatchEditorAgent:
         image_name: Optional[str] = None,
         last_n_observations: int = 0,
         truncate_view: bool = False,
+        spec_symbols: Optional[list] = None,  # requirement symbols (see agent.spec_symbols)
     ):
+        self.spec_symbols = list(spec_symbols or [])
+        self._spec_block_counts: dict = {}  # finding key -> times it blocked a patch post
+        self._pending_spec_note = None
         self.repo_path = Path(repo_path)
         self.commit = commit
         self.problem = problem
@@ -365,6 +369,57 @@ class PatchEditorAgent:
 
         return None  # no build system detected, skip
 
+    def _run_spec_check(self):
+        """Deterministic check of the working tree against the requirement symbols.
+        Returns a message that blocks posting the diff, or None.
+
+        Errors (a named symbol removed / missing) block until fixed, at most 3 times.
+        Warnings (e.g. a named function still nested, signature mismatch) block once, so the
+        agent must consider them, then pass through with the note attached."""
+        if not self.spec_symbols or not self.docker_env:
+            return None
+        from agent.spec_symbols import check_spec_conformance, format_findings
+        try:
+            findings = check_spec_conformance(self.docker_env, str(self.docker_env.repo_path), self.spec_symbols)
+        except Exception as e:
+            self.logger.warning(f"[PatchEditor] Spec check failed to run: {e}")
+            return None
+        if not findings:
+            self.logger.info("[PatchEditor] Spec check passed")
+            return None
+        blocking = []
+        for f in findings:
+            key = (f["symbol"], f["severity"], f["message"][:80])
+            n = self._spec_block_counts.get(key, 0)
+            limit = 3 if f["severity"] == "error" else 1
+            if n < limit:
+                blocking.append(f)
+            self._spec_block_counts[key] = n + 1
+        text = format_findings(findings)
+        if self.message_bus:
+            self.message_bus.post("patch_editor", "spec_check", text)
+        if blocking:
+            self.logger.warning(f"[PatchEditor] Spec check blocked the patch: {[f['symbol'] for f in blocking]}")
+            return text + "\nFix these before sharing the patch again (the diff was NOT posted)."
+        self.logger.info("[PatchEditor] Spec check has only repeated findings; letting the patch through")
+        self._pending_spec_note = text
+        return None
+
+    def _precheck_patch_share(self):
+        """Build check + spec check BEFORE the share_findings tool posts the diff, so the
+        reproducer never validates a patch that fails either. Returns the observation
+        that replaces the tool call, or None to let the share proceed."""
+        build_error = self._run_build_check()
+        if build_error:
+            if self.message_bus:
+                self.message_bus.post("patch_editor", "build_failed", build_error)
+            self.logger.warning("[PatchEditor] Build check failed, patch not shared")
+            return f"[PATCH NOT SHARED]\n{build_error}\nFix the build errors before sharing the patch."
+        spec_error = self._run_spec_check()
+        if spec_error:
+            return f"[PATCH NOT SHARED]\n{spec_error}"
+        return None
+
     def _add_loop_message(self, msg):
         """Append a message to the window manager (if enabled) or the raw list."""
         if self.window_manager:
@@ -417,6 +472,14 @@ class PatchEditorAgent:
 
             if fn:
                 try:
+                    if (c["name"] == self.share_findings.name and self._has_made_edits
+                            and isinstance(c["args"], dict) and c["args"].get("finding_type") == "patch_generated"):
+                        blocked = self._precheck_patch_share()
+                        if blocked:
+                            self.detailed_log.log_tool_call(c["name"], c["args"], blocked)
+                            msgs.append(ToolMessage(f"OBSERVATION:\n{blocked}", tool_call_id=c["id"]))
+                            continue
+                        self._prechecked_share = True
                     out = fn.invoke(c["args"])
                     self.detailed_log.log_tool_call(c["name"], c["args"], out)
                     self.logger.info(f"Tool {c['name']} called with {c['args']}")
@@ -441,15 +504,27 @@ class PatchEditorAgent:
                     elif c["name"] == "share_findings" and self._has_made_edits:
                         self._patch_shared = True
                         if self.message_bus and c["args"].get("finding_type") == "patch_generated":
-                            # Step 1: Build check
-                            build_error = self._run_build_check()
+                            # Step 1: Build check, then spec check (requirement symbols) --
+                            # already done in _precheck_patch_share before the tool posted the diff
+                            if getattr(self, "_prechecked_share", False):
+                                build_error, spec_error = None, None
+                                self._prechecked_share = False
+                            else:
+                                build_error = self._run_build_check()
+                                spec_error = None if build_error else self._run_spec_check()
                             if build_error:
                                 out += f"\n\n{build_error}\nFix the build errors before submitting the patch."
                                 self.message_bus.post("patch_editor", "build_failed", build_error)
                                 self.logger.warning(f"[PatchEditor] Build check failed, not posting diff")
                                 self._patch_shared = False
                                 # Don't block — let agent see error and fix
+                            elif spec_error:
+                                out += f"\n\n{spec_error}"
+                                self._patch_shared = False
                             else:
+                                if self._pending_spec_note:
+                                    out += f"\n\n{self._pending_spec_note}"
+                                    self._pending_spec_note = None
                                 # Step 2: Post diff
                                 try:
                                     unified_diff = self._generate_unified_diff()

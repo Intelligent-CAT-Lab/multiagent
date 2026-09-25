@@ -1,5 +1,6 @@
 """Base class for all execution agents (localizer, patch_editor, reproducer)."""
 from __future__ import annotations
+import re
 import time
 import logging
 from pathlib import Path
@@ -11,6 +12,25 @@ from .context_sharing import SharedContextManager, AgentMessageBus
 from .context_window import create_window_manager
 from .prompt_loader import build_plan_message
 
+
+
+def summarize_bus_payload(msg_type: str, data) -> str:
+    """Render a bus message payload for injection into an agent's context.
+
+    A `patch_generated` payload is the FULL unified diff (can be 70KB+ when a
+    lockfile is touched). Agents never need the diff text in context — the
+    reproducer fetches it via apply_patch() — so replace it with a one-line
+    summary to keep the prompt (and the prompt cache) small.
+    """
+    s = str(data)
+    if msg_type == "patch_generated" and ("diff --git" in s or "--- a/" in s):
+        files = re.findall(r"(?m)^diff --git a/(\S+)", s)
+        adds = sum(1 for l in s.splitlines() if l.startswith("+") and not l.startswith("+++"))
+        dels = sum(1 for l in s.splitlines() if l.startswith("-") and not l.startswith("---"))
+        return (f"<patch available: {len(files)} file(s), +{adds}/-{dels} lines: "
+                f"{', '.join(files[:8])}{' ...' if len(files) > 8 else ''}> "
+                "(call apply_patch() to apply it; the diff text is not shown here)")
+    return s
 
 class BaseAgent:
     """Common fields shared by localizer, patch_editor, and reproducer agents.
@@ -149,7 +169,7 @@ class BaseAgent:
         if not actionable:
             return
 
-        lines = [f"[{m['from']}] {m['type']}: {str(m['data'])}" for m in actionable]
+        lines = [f"[{m['from']}] {m['type']}: {summarize_bus_payload(m['type'], m['data'])}" for m in actionable]
         self._add_message(HumanMessage(
             content=f"[UPDATE from other agents]\n" + "\n".join(lines)
         ))

@@ -14,6 +14,15 @@ from langchain_core.messages import (
 )
 
 
+def _strip_cache_marker(text: str) -> str:
+    """Remove the smuggled cache marker (and the single space after it) exactly,
+    without touching any other whitespace, so content stays byte-stable."""
+    from .utils import CACHE_CONTROL_MARKER
+    if text.startswith(CACHE_CONTROL_MARKER + " "):
+        return text[len(CACHE_CONTROL_MARKER) + 1:]
+    return text.replace(CACHE_CONTROL_MARKER + " ", "").replace(CACHE_CONTROL_MARKER, "")
+
+
 # context window sizes for different models
 MODEL_CONTEXT_LIMITS = {
     "claude-sonnet-4-5": 200000,
@@ -437,7 +446,10 @@ Provide a concise summary (max 300 words):"""
             marker_prefix = CACHE_CONTROL_MARKER + " "
 
         if isinstance(content, str):
-            text = (marker_prefix + content).rstrip() if marker_prefix else content
+            # NEVER strip: the marked copy must be byte-identical (after marker
+            # removal) to the unmarked original sent on later turns, or the
+            # prompt-cache prefix breaks on every observation ending in whitespace.
+            text = (marker_prefix + content) if marker_prefix else content
             message.content = [
                 {"type": "text",
                  "text": text,
@@ -451,7 +463,7 @@ Provide a concise summary (max 300 words):"""
                     from .utils import CACHE_CONTROL_MARKER
                     txt = last.get("text")
                     if isinstance(txt, str) and CACHE_CONTROL_MARKER not in txt:
-                        last["text"] = (CACHE_CONTROL_MARKER + " " + txt).rstrip()
+                        last["text"] = CACHE_CONTROL_MARKER + " " + txt
 
     def _clear_cache_control(self, message: BaseMessage) -> None:
         """Remove cache_control from a message's content."""
@@ -605,7 +617,7 @@ Provide a concise summary (max 300 words):"""
                             block.pop("cache_control", None)
                             t = block.get("text")
                             if isinstance(t, str) and _MARKER in t:
-                                block["text"] = t.replace(_MARKER, "").lstrip()
+                                block["text"] = _strip_cache_marker(t)
 
             # 1+2: system + plan (first 2 entries in messages list).
             for msg in messages[:2]:

@@ -85,6 +85,15 @@ _openrouter_capture = OpenRouterResponseCapture()
 CACHE_CONTROL_MARKER = "<<__CACHE_CONTROL_EPHEMERAL__>>"
 
 
+def _strip_marker_exact(text: str) -> str:
+    """Remove CACHE_CONTROL_MARKER + one space exactly; never lstrip/rstrip the
+    payload, otherwise the marked turn and the unmarked later turns differ and
+    the prompt-cache prefix is invalidated."""
+    if text.startswith(CACHE_CONTROL_MARKER + " "):
+        return text[len(CACHE_CONTROL_MARKER) + 1:]
+    return text.replace(CACHE_CONTROL_MARKER + " ", "").replace(CACHE_CONTROL_MARKER, "")
+
+
 def _inject_cache_control_on_request(request):
     """httpx request event hook: scan body for CACHE_CONTROL_MARKER, strip it
     from text content, and add a sibling cache_control field on that block.
@@ -115,7 +124,7 @@ def _inject_cache_control_on_request(request):
                     continue
                 t = blk.get("text")
                 if isinstance(t, str) and CACHE_CONTROL_MARKER in t:
-                    blk["text"] = t.replace(CACHE_CONTROL_MARKER, "").lstrip()
+                    blk["text"] = _strip_marker_exact(t)
                     blk["cache_control"] = {"type": "ephemeral"}
                     modified = True
 
@@ -130,7 +139,7 @@ def _inject_cache_control_on_request(request):
                 # Convert string content to list-with-block format and strip marker.
                 msg["content"] = [{
                     "type": "text",
-                    "text": content.replace(CACHE_CONTROL_MARKER, "").lstrip(),
+                    "text": conten_strip_marker_exact(t),
                     "cache_control": {"type": "ephemeral"},
                 }]
                 modified = True
@@ -142,7 +151,7 @@ def _inject_cache_control_on_request(request):
         elif isinstance(sys_v, str) and CACHE_CONTROL_MARKER in sys_v:
             data["system"] = [{
                 "type": "text",
-                "text": sys_v.replace(CACHE_CONTROL_MARKER, "").lstrip(),
+                "text": _strip_marker_exact(sys_v),
                 "cache_control": {"type": "ephemeral"},
             }]
             modified = True
@@ -154,7 +163,7 @@ def _inject_cache_control_on_request(request):
             fn = tool.get("function") or {}
             desc = fn.get("description")
             if isinstance(desc, str) and CACHE_CONTROL_MARKER in desc:
-                fn["description"] = desc.replace(CACHE_CONTROL_MARKER, "").lstrip()
+                fn["description"] = _strip_marker_exact(desc)
                 tool["cache_control"] = {"type": "ephemeral"}
                 modified = True
 

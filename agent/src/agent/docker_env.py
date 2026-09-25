@@ -1,10 +1,41 @@
 from __future__ import annotations
 import subprocess
 import logging
+import threading
 import time
-from typing import Optional, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+# Containers started by this process, keyed by instance_id, so a crashed run can
+# remove whatever it started even when the IDs never made it back into graph state.
+_live_lock = threading.Lock()
+_live_containers: Dict[str, Set[str]] = {}
+
+
+def _register_container(instance_id: str, container_id: str) -> None:
+    with _live_lock:
+        _live_containers.setdefault(instance_id, set()).add(container_id)
+
+
+def forget_container(container_id: str) -> None:
+    """Drop a container from the registry once it has been removed."""
+    with _live_lock:
+        for ids in _live_containers.values():
+            ids.discard(container_id)
+
+
+def remove_instance_containers(instance_id: str) -> int:
+    """Force-remove every container this process started for instance_id."""
+    with _live_lock:
+        ids = _live_containers.pop(instance_id, set())
+    for cid in ids:
+        try:
+            subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=15)
+            logger.info(f"[Docker] Removed container {cid[:12]} ({instance_id})")
+        except Exception as e:
+            logger.warning(f"[Docker] Failed to remove container {cid[:12]}: {e}")
+    return len(ids)
 
 
 def get_swebench_image_name(instance_id: str, image_name: str = None) -> str:
@@ -97,6 +128,7 @@ class DockerEnvironment:
                 return False
 
             self.container_id = run_result.stdout.strip()
+            _register_container(self.instance_id, self.container_id)
             logger.info(f"[Docker] Container started: {self.container_id[:12]}")
 
             # Wait for container to be ready
@@ -363,6 +395,7 @@ class DockerEnvironment:
             except Exception as e:
                 logger.warning(f"[Docker] Error stopping container: {e}")
             finally:
+                forget_container(self.container_id)
                 self.container_id = None
 
     def __enter__(self):

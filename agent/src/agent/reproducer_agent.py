@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from langchain_core.messages import SystemMessage, HumanMessage, ToolMessage
+from .base_agent import summarize_bus_payload
 from .utils import DetailedLogger, create_chat_model, enable_anthropic_tool_caching, llm_text
 from .docker_env import DockerEnvironment
 from .context_sharing import SharedContextManager, AgentMessageBus
@@ -99,6 +100,7 @@ class ReproducerAgent:
         last_n_observations: int = 0,
         max_cost: float = 3.0,  # Total per-instance cost cap (shared across all agents in this process)
         truncate_view: bool = False,
+        prepatch_nudge_steps: tuple = (),  # e.g. (10, 14, 18) to force early baseline handoff; off by default (v2 behaviour)
     ):
         self.repo_path = Path(repo_path)
         self.problem = problem
@@ -112,6 +114,7 @@ class ReproducerAgent:
         self.message_bus = message_bus  # Real-time inter-agent communication
         self.image_name = image_name
         self.truncate_view = truncate_view
+        self.PRE_PATCH_NUDGE_STEPS = tuple(prepatch_nudge_steps or ())
         self._last_bus_check_time = 0.0  # Track when we last checked for messages
         self.enable_sliding_window = enable_sliding_window
         self.enable_prompt_caching = enable_prompt_caching
@@ -281,7 +284,7 @@ class ReproducerAgent:
             self.logger.debug(f"[Reproducer] Skipped {len(new_msgs)} non-actionable bus messages")
             return
 
-        lines = [f"[{m['from']}] {m['type']}: {str(m['data'])}" for m in actionable]
+        lines = [f"[{m['from']}] {m['type']}: {summarize_bus_payload(m['type'], m['data'])}" for m in actionable]
         injection = HumanMessage(content=f"[UPDATE from other agents]\n" + "\n".join(lines))
         if self.window_manager:
             self.window_manager.add_message(injection)
@@ -651,6 +654,10 @@ class ReproducerAgent:
         else:
             self.messages.append(msg)
 
+    # Steps at which to force the baseline handoff if bug_confirmed hasn't been shared.
+    # Empty = off (measured v2 configuration). Set via --reproducer-prepatch-nudges.
+    PRE_PATCH_NUDGE_STEPS = ()
+
     def _emit_progressive_nudges(self, step, has_script):
         """Phase-aware last-minute nudges (at max_steps-5 and max_steps-2).
 
@@ -1002,6 +1009,19 @@ class ReproducerAgent:
 
             # Progressive (last-minute) nudges to encourage submission
             self._emit_progressive_nudges(step, self._reproduction_script is not None)
+
+            # Pre-patch phase cap: the baseline + bug_confirmed handoff must not eat the
+            # budget. After PRE_PATCH_NUDGE_STEPS tool turns without bug_confirmed, push
+            # the agent to share what it has and go wait for the patch (no LLM calls).
+            if (not self._bug_confirmed_via_tool and not self._patch_applied
+                    and step in self.PRE_PATCH_NUDGE_STEPS):
+                self._add_loop_message(HumanMessage(content=(
+                    f"You have used {step} steps and have not shared the baseline yet. "
+                    "STOP exploring. On your NEXT turn call share_findings('bug_confirmed', ...) "
+                    "with what you already have (pre-existing failing tests, or your one "
+                    "reproduction test and its output, or 'no existing test covers this'), "
+                    "then call apply_patch() and wait for the patch editor."
+                )))
 
             # Log sliding window stats if enabled
             if self.window_manager:

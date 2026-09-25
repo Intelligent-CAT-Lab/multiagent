@@ -1439,8 +1439,13 @@ def make_share_findings(message_bus, *, agent_name: str, post_callback=None,
             repo_path = docker_env.repo_path
             rc, stdout, stderr = docker_env.run_command(
                 f"cd {repo_path} && git diff", timeout=15)
-            diff = (stdout or "").strip()
-            if diff and (diff.startswith("diff ") or "--- a/" in diff):
+            # Do NOT .strip() the diff: a hunk whose last context line is a blank
+            # source line ends in " \n", and strip() eats it, producing a patch that
+            # "unexpectedly ends in middle of line" / "malformed patch at line N".
+            diff = stdout or ""
+            if diff.strip() and (diff.lstrip().startswith("diff ") or "--- a/" in diff):
+                if not diff.endswith("\n"):
+                    diff += "\n"
                 message_bus.post(agent_name, "patch_generated", diff)
                 _logger.info(f"[{agent_name}] Collected and posted git diff ({len(diff)} chars)")
         except Exception as e:
@@ -1868,12 +1873,18 @@ def make_run_command(docker_env, *, trajectory_callback=None, context_callback=N
             f"cd {docker_env.repo_path} && {cmd}", timeout=60
         )
 
-        # Cap output to avoid blowing up context
+        # Cap output to avoid blowing up context. Keep the head AND the tail:
+        # test runners print the summary line (and the failure list) at the END,
+        # so head-only truncation silently hides every failure in a long run.
         max_chars = 5000
-        if stdout and len(stdout) > max_chars:
-            stdout = stdout[:max_chars] + f"\n... [truncated, {len(stdout)} chars total]"
-        if stderr and len(stderr) > max_chars:
-            stderr = stderr[:max_chars] + f"\n... [truncated, {len(stderr)} chars total]"
+        def _cap(text):
+            if not text or len(text) <= max_chars:
+                return text
+            half = max_chars // 2
+            return (text[:half] + f"\n... [truncated {len(text) - max_chars} of {len(text)} chars; "
+                    f"showing first and last {half}] ...\n" + text[-half:])
+        stdout = _cap(stdout)
+        stderr = _cap(stderr)
 
         result = f"Exit code: {returncode}\n"
         if stdout:
@@ -1952,6 +1963,8 @@ def make_apply_patch(docker_env, *, message_bus=None, shared_context=None):
                 "finished yet, or only shared a text description."
             )
 
+        if not patch_str.endswith("\n"):
+            patch_str += "\n"  # patch/git apply reject a diff whose last line is unterminated
         encoded_diff = _b64.b64encode(patch_str.encode()).decode()
 
         # Reset to clean state before applying new patch

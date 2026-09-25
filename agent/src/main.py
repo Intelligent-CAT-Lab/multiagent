@@ -66,6 +66,12 @@ def run_instance(
     swe_bench_subset: str = "lite",
     last_n_observations: int = 0,
     truncate_view: bool = True,
+    reproducer_max_steps: int = 200,
+    localizer_max_steps: int = 200,
+    localizer_model: str = None,
+    reproducer_model: str = None,
+    reproducer_prepatch_nudges: tuple = (),
+    spec_context: bool = True,
 ):
     """
     Run each single SWE-bench instance.
@@ -82,7 +88,13 @@ def run_instance(
     logging.info(f"Instance directory: {instance_dir}")
     logging.info(f"Problem: {instance.get('problem_statement', '')}")
 
-    from graph.graph_builder import compile_graph
+    from graph.graph_builder import compile_graph, _get_instance_setup_commands
+
+    # Only information an agent may see goes into graph state: the gold patch,
+    # gold tests and test lists stay here and are used just to derive setup commands.
+    setup_repo_path = "/app" if swe_bench_subset == "pro" else "/testbed"
+    instance_setup_script = _get_instance_setup_commands(instance, repo_path=setup_repo_path,
+                                                         swe_bench_subset=swe_bench_subset)
 
     init_state = {
         "instance_id": instance["instance_id"],
@@ -90,9 +102,8 @@ def run_instance(
         "base_commit": instance["base_commit"],
         "problem_statement": instance.get("problem_statement", "") or "",
         "test_cmds": instance.get("test_cmds", []),
-        "patch": instance.get("patch"),
         "image_key": instance.get("image_key"),
-        "instance_data": instance,  # full instance dict for per-instance setup
+        "instance_setup_script": instance_setup_script,
         "swe_bench_subset": swe_bench_subset,  # "lite", "verified", "pro", etc.
 
         # Model (provider:model format)
@@ -142,8 +153,8 @@ def run_instance(
         "patch_validation_status": None,
         "patch_validation_details": None,
 
-        # Per-agent Docker container IDs (populated by repo_node)
-        "localizer_docker_id": None,
+        # Per-agent Docker container IDs (populated by repo_node; the localizer
+        # starts its own container only when it actually runs)
         "reproducer_docker_id": None,
         "patch_editor_docker_id": None,
 
@@ -152,6 +163,27 @@ def run_instance(
 
         # View file truncation
         "truncate_view": truncate_view,
+
+        # Hard step cap for the reproducer agent
+        "reproducer_max_steps": reproducer_max_steps,
+
+        # Hard step cap for the localizer agent
+        "localizer_max_steps": localizer_max_steps,
+
+        # Optional per-agent model overrides (default: same as --model)
+        "localizer_model": localizer_model,
+        "reproducer_model": reproducer_model,
+        "reproducer_prepatch_nudges": tuple(reproducer_prepatch_nudges or ()),
+
+        # Issue sections (Pro columns; empty for datasets that only ship problem_statement)
+        "requirements": instance.get("requirements") or "",
+        "interface": instance.get("interface") or "",
+
+        # Spec context: requirement symbols + related existing tests for reproducer and editor
+        "spec_context_enabled": spec_context,
+        "spec_symbols": None,
+        "access_convention": None,
+        "related_tests": None,
     }
 
     logging.info(f"Compiling graph... (no_plan={no_plan}, shared_plan={shared_plan}, triage={triage}, triage_sequential={triage_sequential}, triage_sequential_always={triage_sequential_always})")
@@ -187,16 +219,11 @@ def run_instance(
             f.write(f"{tag}: {error_str}\n")
         logging.error(f"Error tagged in {error_file}: {tag}")
 
-        # Clean up any running Docker containers
-        import subprocess
-        for key in ["shared_docker_id", "localizer_docker_id", "reproducer_docker_id", "patch_editor_docker_id"]:
-            cid = init_state.get(key)
-            if cid:
-                try:
-                    subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=15)
-                    logging.info(f"Cleaned up container {cid[:12]} ({key})")
-                except Exception:
-                    pass
+        # Clean up any running Docker containers. The container IDs live in graph
+        # state, which is lost on an exception, so use the per-process registry.
+        from agent.docker_env import remove_instance_containers
+        n_removed = remove_instance_containers(instance_id)
+        logging.info(f"Cleaned up {n_removed} leftover container(s) for {instance_id}")
 
         raise
 
@@ -255,8 +282,9 @@ def parse_args():
         "--swe-bench",
         type=str,
         choices=["lite", "verified", "full", "pro", "multimodal"],
-        default="lite",
-        help="SWE-bench subset to load from HuggingFace (default: lite)",
+        default="pro",
+        help="SWE-bench subset to load from HuggingFace (default: pro; "
+             "only 'pro' is implemented by run/batch_instances.load_instances)",
     )
 
     parser.add_argument(
@@ -291,8 +319,8 @@ def parse_args():
     parser.add_argument(
         "--max-cost",
         type=float,
-        default=3.0,
-        help="Maximum cost per instance in USD (default: $3.00)",
+        default=2.0,
+        help="Maximum cost per instance in USD (default: $2.00, the measured v2 configuration)",
     )
 
     parser.add_argument(
@@ -333,6 +361,46 @@ def parse_args():
         type=int,
         default=0,
         help="Elide old tool observations, keeping only the last N verbatim (default: 0=disabled)",
+    )
+    parser.add_argument(
+        "--reproducer-max-steps",
+        type=int,
+        default=40,
+        help="Hard cap on reproducer LLM steps (default: 40, the measured v2 configuration)",
+    )
+    parser.add_argument(
+        "--reproducer-prepatch-nudges",
+        type=str,
+        default="",
+        help="Comma-separated reproducer steps at which to force the baseline handoff if bug_confirmed "
+             "has not been shared, e.g. '10,14,18'. Default: off (v2 behaviour)",
+    )
+    parser.add_argument(
+        "--localizer-max-steps",
+        type=int,
+        default=200,
+        help="Hard cap on localizer LLM steps (default: 200)",
+    )
+    parser.add_argument(
+        "--localizer-model",
+        type=str,
+        default=None,
+        help="Model for the localizer agent only (default: same as --model)",
+    )
+    parser.add_argument(
+        "--reproducer-model",
+        type=str,
+        default=None,
+        help="Model for the reproducer agent only (default: same as --model)",
+    )
+    parser.add_argument(
+        "--spec-context",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Before the reproducer and patch editor start, extract the symbols the issue's "
+             "Requirements/Interface name, resolve them at the base commit, find existing tests "
+             "for the suspected buggy code and how they reach it, and give all of it to both "
+             "agents; the editor's patch is also checked against the symbols (default: on)",
     )
     parser.add_argument(
         "--truncate-view",
@@ -423,6 +491,12 @@ if __name__ == "__main__":
         last_n_observations=args.last_n_observations,
         swe_bench_subset=args.swe_bench,
         truncate_view=args.truncate_view,
+        reproducer_max_steps=args.reproducer_max_steps,
+        localizer_max_steps=args.localizer_max_steps,
+        localizer_model=args.localizer_model,
+        reproducer_model=args.reproducer_model,
+        reproducer_prepatch_nudges=tuple(int(x) for x in args.reproducer_prepatch_nudges.split(",") if x.strip()),
+        spec_context=args.spec_context,
     )
 
     print("\n" + "=" * 80)
