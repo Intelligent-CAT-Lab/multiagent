@@ -139,8 +139,8 @@ class PatchEditorAgent:
         Uses Docker to run git diff inside the container.
 
         Three-level fallback:
-        1. git diff --unified=3 (unstaged changes)
-        2. git diff HEAD --unified=3 (staged changes)
+        1. git diff --ignore-submodules --unified=3 (unstaged changes)
+        2. git diff --ignore-submodules HEAD --unified=3 (staged changes)
         3. git status --porcelain + per-file diffs (diagnostic)
         """
         if self.docker_env is None:
@@ -150,7 +150,7 @@ class PatchEditorAgent:
         try:
             # Level 1: unstaged changes
             returncode, stdout, stderr = self.docker_env.run_command(
-                f"cd {self.docker_env.repo_path} && git diff --unified=3",
+                f"cd {self.docker_env.repo_path} && git diff --ignore-submodules --unified=3",
                 timeout=60
             )
             if returncode == 0 and stdout.strip():
@@ -160,7 +160,7 @@ class PatchEditorAgent:
             # Level 2: staged changes (in case edits were staged)
             self.logger.info("git diff empty, trying git diff HEAD...")
             returncode, stdout, stderr = self.docker_env.run_command(
-                f"cd {self.docker_env.repo_path} && git diff HEAD --unified=3",
+                f"cd {self.docker_env.repo_path} && git diff --ignore-submodules HEAD --unified=3",
                 timeout=60
             )
             if returncode == 0 and stdout.strip():
@@ -185,7 +185,7 @@ class PatchEditorAgent:
                         if ' -> ' in filepath:
                             filepath = filepath.split(' -> ')[-1]
                         rc, fdiff, _ = self.docker_env.run_command(
-                            f"cd {self.docker_env.repo_path} && git diff --unified=3 -- '{filepath}' 2>/dev/null || git diff HEAD --unified=3 -- '{filepath}' 2>/dev/null",
+                            f"cd {self.docker_env.repo_path} && git diff --ignore-submodules --unified=3 -- '{filepath}' 2>/dev/null || git diff --ignore-submodules HEAD --unified=3 -- '{filepath}' 2>/dev/null",
                             timeout=30
                         )
                         if rc == 0 and fdiff.strip():
@@ -887,12 +887,14 @@ class PatchEditorAgent:
                     if unified_diff:
                         self.logger.info(f"[PatchEditor] Submitting last patch on cost limit ({len(unified_diff)} bytes)")
                     self._log_window_stats_on_exit()
-                    return {
+                    result = {
                         "patch_editor_modified_file": modified_files if modified_files else ["(cost_limit_exceeded)"],
                         "patch_editor_patch": ["Cost limit reached — submitting latest patch"],
                         "patch_editor_unified_diff": [unified_diff] if unified_diff else [],
                         "done_count": 1,
                     }
+                    self.detailed_log.log_result(result)  # keep the cost summary on this exit path too
+                    return result
 
             except Exception as e:
                 self.logger.error(f"LLM call failed: {e}")

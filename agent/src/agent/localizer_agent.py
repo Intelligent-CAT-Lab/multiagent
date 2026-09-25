@@ -124,11 +124,13 @@ class LocalizerAgent(BaseAgent):
             if self.detailed_log.should_stop():
                 self.logger.warning(f"Cost limit exceeded at step {step}, stopping early")
                 self._log_window_stats_on_exit()
-                return {
+                result = {
                     "localizer_file": ["(cost_limit_exceeded)"],
                     "localizer_rationale": [f"Cost limit (${self.detailed_log.max_cost:.2f}) exceeded"],
                     "done_count": 1,
                 }
+                self.detailed_log.log_result(result)  # keep the cost summary on this exit path too
+                return result
 
             if self._execute_tool_calls(resp) is not None:
                 # After sharing findings, exit — other agents take over

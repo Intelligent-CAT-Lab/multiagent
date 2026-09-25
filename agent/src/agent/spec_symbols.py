@@ -18,7 +18,8 @@ from typing import Dict, Iterable, List, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 _KIND_WORDS = {
-    "function": "function", "func": "function", "helper": "function",
+    "function": "function", "func": "function", "helper": "function", "hook": "function",
+    "component": "function", "util": "function", "utility": "function",
     "method": "method", "class": "class", "struct": "struct", "type": "type",
     "interface": "interface", "enum": "type",
 }
@@ -43,6 +44,7 @@ class SpecSymbol:
     base_scope: Optional[str] = None   # None = not found; "" = module level; "func:X" | "class:X"
     base_sig: str = ""
     dual: bool = False           # described as a function in one place and a method in another
+    base_export: str = ""        # JS/TS only: "default", "named", "default+named" or "" at the base commit
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -198,9 +200,9 @@ def _parse_requirements(requirements: str, symbols: Dict[str, SpecSymbol]) -> No
     # Sentences with an explicit kind word: "the existing function `make_author`", "method `X.y`",
     # "class named `Foo`"; also "`make_author` function"
     pat_before = re.compile(
-        rf"(existing\s+|new\s+)?(?:(function|method|class|struct|type|interface|helper)s?)\s+"
+        rf"(existing\s+|new\s+)?(?:(function|method|class|struct|type|interface|helper|hook|component|util|utility)s?)\s+"
         rf"(?:named\s+|called\s+)?`([\w.]+(?:\([^`]*\))?)`", re.I)
-    pat_after = re.compile(rf"`([\w.]+(?:\([^`]*\))?)`\s+(function|method|class|struct|type|interface|helper)\b", re.I)
+    pat_after = re.compile(rf"`([\w.]+(?:\([^`]*\))?)`\s+(function|method|class|struct|type|interface|helper|hook|component|util|utility)\b", re.I)
     for m in pat_before.finditer(text):
         q = _split_qualified(m.group(3))
         if not q:
@@ -249,7 +251,7 @@ def _parse_requirements(requirements: str, symbols: Dict[str, SpecSymbol]) -> No
             continue  # module/instance attribute in prose (time.Now, media_file.id), not a repo symbol
         if q[1].isupper() and len(q[1]) <= 4:
             continue  # SQL keywords and the like
-        if q[1][0].isupper() or m.group(2) is not None or q[0] or "_" in q[1]:
+        if q[1][0].isupper() or m.group(2) is not None or q[0] or "_" in q[1] or re.search(r"[a-z][A-Z]", q[1]):
             snippet = text[max(0, m.start() - 60):m.end() + 100].replace("\n", " ")
             _add(symbols, SpecSymbol(name=q[1], qualifier=q[0], evidence=snippet.strip()))
 
@@ -309,6 +311,25 @@ print(json.dumps(out))
 '''
 
 
+_JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
+
+
+def js_export_kind(source: str, name: str) -> str:
+    """How a JS/TS module exports `name`: "default", "named", "default+named" or ""."""
+    n = re.escape(name)
+    default = bool(re.search(
+        rf"export\s+default\s+(?:async\s+)?(?:function\s*\*?|class)\s+{n}\b"
+        rf"|export\s+default\s+{n}\s*[;\n]"
+        rf"|export\s*\{{[^}}]*\b{n}\s+as\s+default\b[^}}]*\}}"
+        rf"|module\.exports\s*=\s*{n}\s*[;\n]", source))
+    named = bool(re.search(
+        rf"export\s+(?:declare\s+)?(?:const|let|var|async\s+function|function\s*\*?|class|type|interface|enum|abstract\s+class)\s+{n}\b"
+        rf"|export\s*\{{[^}}]*(?<![\w$]){n}(?:\s*,|\s*\}})"
+        rf"|export\s*\{{[^}}]*\bas\s+{n}\s*[,}}]"
+        rf"|(?:module\.)?exports\.{n}\s*=", source))
+    return "+".join(k for k, v in (("default", default), ("named", named)) if v)
+
+
 def symbol_table(docker_env, repo_path: str, path: str, revision: Optional[str] = None) -> Optional[List[dict]]:
     """[{name, kind, scope, sig, line}] for one file, at `revision` or in the working tree.
     Python is parsed in the container (ast); other languages via tree-sitter on the host."""
@@ -341,19 +362,22 @@ def symbol_table(docker_env, repo_path: str, path: str, revision: Optional[str] 
         logger.warning(f"[Spec] tree-sitter failed for {path}: {e}")
         return None
     table = []
+    is_js = path.endswith(_JS_EXTS)
     for e in outline:
         kind = e.get("kind", "")
         name = e.get("name", "")
+        if is_js and kind in ("function", "variable", "class") or (is_js and kind in _CLASS_KINDS):
+            e = {**e, "export": js_export_kind(out, name)}
         if kind == "function":
             recv = e.get("receiver")  # Go method on a non-struct type
             if recv:
                 table.append({"name": name, "kind": "method", "scope": f"class:{recv}", "sig": e.get("sig", ""), "line": e.get("start")})
             else:
-                table.append({"name": name, "kind": "function", "scope": "", "sig": e.get("sig", ""), "line": e.get("start")})
+                table.append({"name": name, "kind": "function", "scope": "", "sig": e.get("sig", ""), "line": e.get("start"), "export": e.get("export", "")})
         elif kind == "variable":  # Go type alias / JS const; module-level, callable or not
-            table.append({"name": name, "kind": "variable", "scope": "", "sig": e.get("sig", ""), "line": e.get("start")})
+            table.append({"name": name, "kind": "variable", "scope": "", "sig": e.get("sig", ""), "line": e.get("start"), "export": e.get("export", "")})
         elif kind in _CLASS_KINDS or kind == "struct":
-            table.append({"name": name, "kind": "class", "scope": "", "sig": "", "line": e.get("start")})
+            table.append({"name": name, "kind": "class", "scope": "", "sig": "", "line": e.get("start"), "export": e.get("export", "")})
             for m_ in e.get("methods", []) or []:
                 if m_.get("kind") == "field":
                     continue
@@ -429,8 +453,11 @@ def resolve_spec_symbols(docker_env, repo_path: str, base_commit: str, symbols: 
             if p not in tables:
                 tables[p] = symbol_table(docker_env, repo_path, p, revision=base_commit)
             entry = _lookup(tables[p] or [], s)
+            if entry and s.kind == "unknown" and not s.qualifier and not s.name[0].isupper() and entry.get("kind") != "function":
+                continue  # a prop/param/field name from prose (matches a const or an interface member), not a symbol tests call
             if entry:
-                s.path, s.base_scope, s.base_sig = p, entry["scope"], entry.get("sig", "")
+                s.path, s.base_scope, s.base_sig = p, entry["scope"], " ".join((entry.get("sig") or "").split())
+                s.base_export = entry.get("export", "") if p.endswith(_JS_EXTS) else ""
                 if s.kind == "unknown":
                     s.kind = entry["kind"] if entry["kind"] != "method" else "method"
                     if entry["kind"] == "method":
@@ -595,6 +622,24 @@ def check_spec_conformance(docker_env, repo_path: str, symbols: List[dict]) -> L
                                              (" (it existed at the base commit -- do not remove or rename it)." if existed else " (the Interface declares it there).")))
                 continue
 
+        # JS/TS: the symbol must be importable the way tests import it
+        if s.path.endswith(_JS_EXTS):
+            exp = entry.get("export", "")
+            stem = os.path.basename(s.path).rsplit(".", 1)[0]
+            if "default" in s.base_export and "default" not in exp:
+                findings.append(dict(severity="error", symbol=s.display, path=s.path,
+                                     message=f"`{s.name}` was the default export of {s.path} at the base commit and no longer is; tests that `import {s.name} from '.../{stem}'` break."))
+            elif "named" in s.base_export and "named" not in exp:
+                findings.append(dict(severity="error", symbol=s.display, path=s.path,
+                                     message=f"`{s.name}` was a named export of {s.path} at the base commit and no longer is; tests that `import {{ {s.name} }} from '.../{stem}'` break."))
+            elif not exp:
+                findings.append(dict(severity="warning", symbol=s.display, path=s.path,
+                                     message=f"`{s.name}` is not exported from {s.path}; tests cannot import it."))
+            elif stem == s.name and "default" not in exp:
+                findings.append(dict(severity="warning", symbol=s.display, path=s.path,
+                                     message=(f"{s.path} is named after `{s.name}` but only exports it as a named export; tests may "
+                                              f"`import {s.name} from '.../{stem}'`. Add `export default {s.name};` alongside the named export.")))
+
         # signature: every parameter the issue names must be accepted
         want = _param_names(s.signature) if s.signature else []
         have = _param_names(entry.get("sig", "")) if entry.get("sig") else []
@@ -636,6 +681,8 @@ def format_spec_context(symbols: List[dict], access_convention: str, role: str) 
         base = f"; {_scope_text(s)}" if s.path else ""
         if s.base_sig and s.base_sig != s.signature:
             base += f", currently {s.base_sig}"
+        if s.base_export:
+            base += f", exported as {s.base_export.replace('+', ' and ')} export"
         tag = " [declared in Interface]" if s.declared else ""
         if s.dual:
             kind = (f"called a FUNCTION by the Interface and a METHOD by the Requirements -- expose it BOTH ways "
@@ -652,6 +699,9 @@ def format_spec_context(symbols: List[dict], access_convention: str, role: str) 
             "    signature, so `module.name(...)` works. A helper nested inside another function is invisible to",
             "    tests: lift it to module scope (keep calling it from the original place).",
             "  - Every requirement-named METHOD must exist on its class; every named CLASS/TYPE at module level.",
+            "  - JS/TS: keep every existing export of a named symbol; a module named after the symbol (e.g.",
+            "    useFoo.ts) must export it BOTH as a named export and as `export default`, since tests import",
+            "    either way.",
             "  - Never rename or remove a requirement-named symbol that exists at the base commit.",
             "  - A deterministic spec check runs when you share your patch and blocks it until these hold.",
         ]

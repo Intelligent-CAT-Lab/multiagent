@@ -1438,7 +1438,7 @@ def make_share_findings(message_bus, *, agent_name: str, post_callback=None,
         try:
             repo_path = docker_env.repo_path
             rc, stdout, stderr = docker_env.run_command(
-                f"cd {repo_path} && git diff", timeout=15)
+                f"cd {repo_path} && git diff --ignore-submodules", timeout=15)
             # Do NOT .strip() the diff: a hunk whose last context line is a blank
             # source line ends in " \n", and strip() eats it, producing a patch that
             # "unexpectedly ends in middle of line" / "malformed patch at line N".

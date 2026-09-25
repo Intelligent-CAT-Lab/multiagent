@@ -243,6 +243,31 @@ echo "SCRUB: ok ($reachable objects reachable from base)"
 """
 
 
+def _get_worktree_reset_commands(repo_path: str, base_commit: str) -> str:
+    """Put the working tree in the state the grader will use: `git reset --hard` to the
+    checked-out base commit and `git clean -fd` (untracked, non-ignored files). Some
+    images ship with files already modified by their own install/build step
+    (yarn.lock, built bundles, vendored checkouts); left in place they end up inside the
+    submitted patch because the editor's `git diff` reports every difference from the
+    base. Uses only HEAD, which the scrub verifies is the base commit."""
+    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", base_commit or ""):
+        raise ValueError(f"invalid base commit: {base_commit!r}")
+    repo = shlex.quote(repo_path)
+    return f"""set -u
+cd {repo} || exit 1
+git config --global --add safe.directory {repo} 2>/dev/null
+base=$(git rev-parse --verify -q "{base_commit}^{{commit}}") || {{ echo "RESET: base commit {base_commit} not found"; exit 1; }}
+[ "$(git rev-parse HEAD)" = "$base" ] || {{ echo "RESET: HEAD $(git rev-parse --short HEAD) is not the base commit"; exit 1; }}
+before=$(git status --porcelain --ignore-submodules | wc -l)
+git reset -q --hard "$base" || exit 1
+git clean -fdq || exit 1
+after=$(git status --porcelain --ignore-submodules | wc -l)
+[ "$after" -eq 0 ] || {{ echo "RESET: $after paths still dirty"; git status --porcelain --ignore-submodules | head -5; exit 1; }}
+[ "$(git rev-parse HEAD)" = "$base" ] || {{ echo "RESET: HEAD moved"; exit 1; }}
+echo "RESET: ok ($before dirty paths removed, tree = base $(git rev-parse --short "$base"))"
+"""
+
+
 def _start_instance_container(state: dict, role: str, log) -> Optional[str]:
     """Start a container for one agent from the instance image and run the
     per-instance setup script in it. Returns the container ID, or None on failure."""
@@ -263,6 +288,19 @@ def _start_instance_container(state: dict, role: str, log) -> Optional[str]:
         log.error(f"[Docker] Failed to start {role} container")
         return None
     log.info(f"[Docker] {role} container started: {docker.container_id[:12]}")
+
+    # Same tree the grader applies patches to; must precede the setup script, which may
+    # legitimately create untracked files
+    try:
+        reset = _get_worktree_reset_commands(repo_path, state.get("base_commit", ""))
+        rc, out, err = docker.run_command(reset, timeout=600, activate_conda=False)
+    except Exception as e:
+        rc, out, err = 1, "", str(e)
+    if rc != 0:
+        log.error(f"[Docker] Working-tree reset failed in {role} container (rc={rc}): {(out or '')[-300:]} {(err or '')[-300:]}")
+        _remove_container(docker.container_id, role, log)
+        return None
+    log.info(f"[Docker] {role} container: {(out or '').strip().splitlines()[-1] if out else 'reset'}")
 
     if setup_script:
         rc, out, err = docker.run_command(setup_script, timeout=300)
