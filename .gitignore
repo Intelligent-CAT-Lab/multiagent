@@ -1,3 +1,4 @@
 __pycache__/
 *.log
-icat-agent/.pytest_cache
+.pytest_cache/
+.env
