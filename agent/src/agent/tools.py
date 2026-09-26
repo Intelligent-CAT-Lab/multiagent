@@ -70,6 +70,21 @@ def make_find_files(docker_env):
     return find_files
 
 
+MAX_OBSERVATION_CHARS = 20000
+
+
+def clip_observation(text, max_chars: int = MAX_OBSERVATION_CHARS, head: int = 14000, tail: int = 4000):
+    """Bound a tool observation so one oversized result (a grep over minified JS returned
+    439 KB once, i.e. ~170K tokens on every later call) cannot eat the instance budget."""
+    if text is None:
+        return text
+    s = text if isinstance(text, str) else str(text)
+    if len(s) <= max_chars:
+        return s
+    return (s[:head] + f"\n... [observation truncated: {len(s):,} chars total, showing the first {head:,} "
+            f"and last {tail:,}; narrow the query (path / file_pattern / a more specific pattern)] ...\n" + s[-tail:])
+
+
 def make_grep_content(docker_env):
     """Create a grep_content tool bound to the given Docker environment."""
     @tool
@@ -109,10 +124,10 @@ def make_grep_content(docker_env):
         lines = stdout.strip().split('\n')
         target = path or "repo"
         result = f"[Found {len(lines)} matches for '{pattern}' in {target}]\n"
-        result += "\n".join(lines[:100])
+        result += "\n".join(l if len(l) <= 300 else l[:300] + f" ...[line truncated, {len(l):,} chars]" for l in lines[:100])
         if len(lines) > 100:
             result += f"\n... and {len(lines) - 100} more matches"
-        return result
+        return clip_observation(result)
     return grep_content
 
 
@@ -1469,7 +1484,11 @@ def make_share_findings(message_bus, *, agent_name: str, post_callback=None,
                 _logger.info(f"[{agent_name}] Patch shared. Waiting for reproducer validation...")
                 # Anchor on this patch's id so a verdict from a previous round
                 # isn't mistaken for this patch's result.
-                feedback = message_bus.wait_for_validation(timeout=600, after_id=posted_id)
+                feedback = message_bus.wait_for_validation(timeout=600, after_id=posted_id, stop_when_reproducer_done=True)
+                if feedback is not None and feedback.get("type") in ("reproducer_done", "reproducer_complete"):
+                    return ("[Shared with other agents] patch_generated.\n"
+                            "NOTE: the reproducer has finished and will not validate further patches. "
+                            "Re-check your change against the failure details you already received, then declare DONE.")
                 if feedback is None:
                     return ("[Shared with other agents] patch_generated.\n"
                             "WARNING: Timed out waiting for validation (600s). "
@@ -1492,6 +1511,49 @@ def make_share_findings(message_bus, *, agent_name: str, post_callback=None,
             return f"[Shared with other agents] {finding_type}: {data[:200]}"
         return "[No message bus available - findings not shared]"
     return share_findings
+
+
+def latest_reproduction_steps(message_bus):
+    """Commands the reproducer registered + its latest reproduction script, from the bus."""
+    commands, script = [], None
+    if not message_bus:
+        return commands, script
+    for m in message_bus.read():
+        if m.get("from") != "reproducer":
+            continue
+        if m.get("type") == "reproduction_steps" and isinstance(m.get("data"), dict):
+            commands = list(m["data"].get("commands") or [])
+        elif m.get("type") == "reproduction_script" and isinstance(m.get("data"), dict):
+            script = m["data"].get("script") or None
+    return commands, script
+
+
+def make_run_reproduction(docker_env, message_bus):
+    """Patch-editor tool: run exactly the reproducer's reproduction steps in the editor's own
+    container, so a revision can be checked before it is shared (saves validator rounds)."""
+    @tool
+    def run_reproduction() -> str:
+        """Run the reproducer's reproduction steps (its script and the test commands it registered)
+        against YOUR current working tree. Use after fixing a validation failure, before sharing again."""
+        if (err := _require_docker(docker_env)):
+            return err
+        commands, script = latest_reproduction_steps(message_bus)
+        if not commands and not script:
+            return "[No reproduction steps shared by the reproducer yet]"
+        repo = docker_env.repo_path
+        parts, failed = [], 0
+        if script:
+            docker_env.write_file("/tmp/icat_reproduction.py", script)
+            rc, out, err = docker_env.run_command(f"cd {repo} && python3 /tmp/icat_reproduction.py 2>&1", timeout=300)
+            failed += rc != 0
+            parts.append(f"$ python3 /tmp/icat_reproduction.py   [{'PASS' if rc == 0 else 'FAIL'} exit={rc}]\n{clip_observation((out or '') + (err or ''), 6000, 4000, 1500)}")
+        for cmd in commands[:6]:
+            rc, out, err = docker_env.run_command(f"cd {repo} && {cmd} 2>&1", timeout=600)
+            failed += rc != 0
+            parts.append(f"$ {cmd}   [{'PASS' if rc == 0 else 'FAIL'} exit={rc}]\n{clip_observation((out or '') + (err or ''), 6000, 4000, 1500)}")
+        head = f"=== REPRODUCTION STEPS: {len(parts) - failed} passed, {failed} failed ===\n"
+        return clip_observation(head + "\n\n".join(parts))
+    return run_reproduction
 
 
 def make_check_findings(message_bus, *, agent_name: str):
@@ -1687,6 +1749,9 @@ def make_run_regression_tests(
             if t and t not in _registered_tests:
                 _registered_tests.append(t)
                 added += 1
+        if message_bus and _registered_tests:
+            # lets the patch editor run the same commands itself (run_reproduction)
+            message_bus.post("reproducer", "reproduction_steps", {"commands": list(_registered_tests)})
         return f"[OK] Registered {added} test command(s). Total registered: {len(_registered_tests)}. These will be run in future run_regression_tests calls."
 
     @tool

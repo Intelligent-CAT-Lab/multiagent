@@ -591,8 +591,10 @@ class DetailedLogger:
 
     def __init__(self, agent_name: str, instance_id: str, log_dir: str = "logs",
                  model_name: str = "openai:gpt-5-mini",
-                 max_cost: float = DEFAULT_MAX_COST_PER_INSTANCE, total_cost_limit: float = 0.0):
+                 max_cost: float = DEFAULT_MAX_COST_PER_INSTANCE, total_cost_limit: float = 0.0,
+                 agent_max_cost: float = 0.0):
         self.agent_name = agent_name
+        self.agent_max_cost = agent_max_cost  # this agent's share of the instance budget (0 = only the shared cap)
         self.instance_id = instance_id
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(exist_ok=True, parents=True)
@@ -767,6 +769,14 @@ class DetailedLogger:
         return self.cost_tracker.get_remaining_budget()
 
     def should_stop(self) -> bool:
+        if self.agent_max_cost > 0:
+            own = self.cost_tracker.get_summary().get("total_cost_usd", 0.0)
+            if own >= self.agent_max_cost:
+                self.logger.warning(
+                    f"[{self.agent_name}] Agent budget share exceeded: ${own:.4f} >= ${self.agent_max_cost:.2f} "
+                    f"(instance cap ${self.max_cost:.2f}); stopping so the other agents keep their share"
+                )
+                return True
         if self.cost_tracker.check_limit():
             self.logger.warning(
                 f"[{self.agent_name}] Total cost limit exceeded: "

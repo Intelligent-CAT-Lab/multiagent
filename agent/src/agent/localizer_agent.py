@@ -13,6 +13,7 @@ from .tools import (
 
 
 class LocalizerAgent(BaseAgent):
+    COST_SHARE = 0.35  # localizer may spend at most 35% of the instance budget
     ROLE = "localizer"
 
     def __init__(

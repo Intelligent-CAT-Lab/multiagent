@@ -138,6 +138,15 @@ class AgentMessageBus:
         lines = []
         for m in msgs:
             data_str = str(m["data"])
+            if m["type"] == "patch_generated" and data_str.startswith("diff --git"):
+                files = [l[len("diff --git a/"):].split(" b/")[0] for l in data_str.splitlines() if l.startswith("diff --git a/")]
+                data_str = f"<unified diff, {len(data_str):,} chars, files: {', '.join(files[:8])}>"
+            elif m["type"] == "reproduction_script":
+                data_str = f"<reproduction script, {len(str((m['data'] or {}).get('script', ''))):,} chars; run it with run_reproduction()>"
+            elif m["type"] == "reproduction_steps":
+                data_str = f"<{len((m['data'] or {}).get('commands', []))} registered test command(s); run them with run_reproduction()>"
+            elif len(data_str) > 3000:
+                data_str = data_str[:3000] + f" ...[{len(data_str):,} chars]"
             lines.append(f"[{m['from']}] {m['type']}: {data_str}")
         return "\n".join(lines)
 
@@ -151,8 +160,18 @@ class AgentMessageBus:
         self._test_results_ready.clear()
         return self._test_results_ready.wait(timeout=timeout)
 
+    _DONE_TYPES = ("reproducer_done", "reproducer_complete")
+
+    def reproducer_finished(self) -> Optional[Dict[str, Any]]:
+        """The reproducer's done message if it has already exited, else None."""
+        with self._lock:
+            for m in reversed(self._messages):
+                if m["type"] in self._DONE_TYPES:
+                    return m
+        return None
+
     def wait_for_validation(
-        self, timeout: float = 600, after_id: int = 0
+        self, timeout: float = 600, after_id: int = 0, stop_when_reproducer_done: bool = False
     ) -> Optional[Dict[str, Any]]:
         """Block until the reproducer posts a validation verdict, i.e. a
         validation_passed / validation_failed / validation_complete message with
@@ -177,10 +196,14 @@ class AgentMessageBus:
                         break  # older than the caller's anchor — stop scanning
                     if m["type"] in self._VALIDATION_TYPES:
                         return m
+            if stop_when_reproducer_done:
+                done = self.reproducer_finished()
+                if done is not None:
+                    return done  # no verdict will ever come; caller checks the type
             remaining = deadline - time.time()
             if remaining <= 0:
                 return None
-            self._validation_feedback_ready.wait(timeout=remaining)
+            self._validation_feedback_ready.wait(timeout=min(remaining, 5.0 if stop_when_reproducer_done else remaining))
 
     @staticmethod
     def validation_verdict(feedback: Dict[str, Any]) -> Optional[bool]:

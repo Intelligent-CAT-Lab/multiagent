@@ -10,7 +10,7 @@ from .context_sharing import SharedContextManager, AgentMessageBus
 from .prompt_loader import get_patch_editor_prompt, build_plan_message
 from .context_window import SlidingWindowManager, create_window_manager
 from .tools import (
-    make_create_file,
+    make_create_file, clip_observation,
     make_list_dir, make_view_file, make_view_symbol, make_view_outline,
     make_edit_file, make_search_replace, make_grep_content,
     make_trace_call_chain,
@@ -18,6 +18,41 @@ from .tools import (
 )
 
 _CONTINUE_LOOP = object()
+
+def _is_test_path(path: str) -> bool:
+    from agent.related_tests import is_test_file
+    return is_test_file(path.strip().lstrip("./"))
+
+
+def strip_test_file_hunks(diff: str) -> str:
+    """Drop file sections of a unified diff that touch test files (the graders overwrite them)."""
+    if not diff or "diff --git" not in diff:
+        return diff
+    out, keep = [], True
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            path = line[len("diff --git a/"):].split(" b/")[0].strip()
+            keep = not _is_test_path(path)
+        if keep:
+            out.append(line)
+    return "".join(out)
+
+
+def choose_best_round(rounds):
+    """rounds: [{'diff', 'verdict' ('passed'|'failed'|None), 'failed' (int|None)}] in order.
+    Prefer a passed round (latest), then the fewest failing tests, then the latest round."""
+    if not rounds:
+        return None
+    passed = [r for r in rounds if r.get("verdict") == "passed" and r.get("diff")]
+    if passed:
+        return passed[-1]["diff"]
+    counted = [r for r in rounds if isinstance(r.get("failed"), int) and r.get("diff")]
+    if counted:
+        best = min(counted, key=lambda r: (r["failed"], -rounds.index(r)))
+        return best["diff"]
+    withdiff = [r for r in rounds if r.get("diff")]
+    return withdiff[-1]["diff"] if withdiff else None
+
 
 class PatchEditorAgent:
     def __init__(
@@ -43,6 +78,7 @@ class PatchEditorAgent:
     ):
         self.spec_symbols = list(spec_symbols or [])
         self._spec_block_counts: dict = {}  # finding key -> times it blocked a patch post
+        self._rounds: list = []  # per shared patch: {'diff', 'verdict', 'failed'} for best-of-rounds submission
         self._pending_spec_note = None
         self.repo_path = Path(repo_path)
         self.commit = commit
@@ -155,7 +191,7 @@ class PatchEditorAgent:
             )
             if returncode == 0 and stdout.strip():
                 self.logger.info(f"Generated unified diff via git diff ({len(stdout)} bytes)")
-                return stdout
+                return strip_test_file_hunks(stdout)
 
             # Level 2: staged changes (in case edits were staged)
             self.logger.info("git diff empty, trying git diff HEAD...")
@@ -165,7 +201,7 @@ class PatchEditorAgent:
             )
             if returncode == 0 and stdout.strip():
                 self.logger.info(f"Generated unified diff via git diff HEAD ({len(stdout)} bytes)")
-                return stdout
+                return strip_test_file_hunks(stdout)
 
             # Level 3: diagnostic - check git status and diff individual files
             self.logger.warning("git diff and git diff HEAD both empty, trying per-file diagnostics...")
@@ -193,7 +229,7 @@ class PatchEditorAgent:
                 if diff_parts:
                     combined = "\n".join(diff_parts)
                     self.logger.info(f"Generated unified diff via per-file fallback ({len(combined)} bytes)")
-                    return combined
+                    return strip_test_file_hunks(combined)
 
             self.logger.warning("No changes detected by any diff strategy")
             return ""
@@ -204,6 +240,7 @@ class PatchEditorAgent:
 
     # Message types to SKIP (noisy status updates).
     _SKIP_TYPES = {
+        "reproduction_steps", "reproduction_script",  # consumed by run_reproduction(), not by reading
         "test_info", "status_update",
     }
 
@@ -328,6 +365,10 @@ class PatchEditorAgent:
             docker_env=self.docker_env,
         )
         self.check_findings = make_check_findings(self.message_bus, agent_name="patch_editor")
+        # NOTE: no run_reproduction tool. Letting the editor iterate against the reproducer's own
+        # script made that script the optimisation target: approvals rose to 65% first-round and
+        # 43% of them were wrong (measured on 252 instances, 2026-09-25). Validation stays with
+        # the reproducer, which must fail the patch on its own evidence.
 
         all_tools = [self.list_dir, self.view_file, self.edit_file, self.create_file, self.search_replace, self.view_symbol, self.view_outline, self.grep_content, self.trace_call_chain, self.share_findings, self.check_findings]
         self.model_with_tools = enable_anthropic_tool_caching(
@@ -405,6 +446,19 @@ class PatchEditorAgent:
         self._pending_spec_note = text
         return None
 
+    def _record_round(self, diff, verdict, since):
+        """Remember this round's diff and how it validated (failing-test count from the
+        reproducer's structured regression results posted after the share, if any)."""
+        failed = None
+        try:
+            for m in self.message_bus.read(since=since) if self.message_bus else []:
+                if m.get("type") == "regression_test_results" and isinstance(m.get("data"), dict) and m["data"].get("phase") == "after":
+                    failed = int(m["data"].get("failed", 0) or 0) + int(m["data"].get("errors", 0) or 0)
+        except Exception:
+            failed = None
+        self._rounds.append({"diff": diff, "verdict": verdict, "failed": failed})
+        self.logger.info(f"[PatchEditor] Round {len(self._rounds)}: verdict={verdict} failed_tests={failed}")
+
     def _precheck_patch_share(self):
         """Build check + spec check BEFORE the share_findings tool posts the diff, so the
         reproducer never validates a patch that fails either. Returns the observation
@@ -472,6 +526,15 @@ class PatchEditorAgent:
 
             if fn:
                 try:
+                    if c["name"] in (self.edit_file.name, self.search_replace.name, self.create_file.name) \
+                            and isinstance(c["args"], dict) and _is_test_path(str(c["args"].get("path", ""))):
+                        refused = (f"[REFUSED] {c['args'].get('path')} is a test file. The graders replace test files with their "
+                                   f"own versions, so editing tests cannot make the hidden tests pass and the hunk would be dropped "
+                                   f"from your patch. If an existing test asserts the OLD behaviour the issue changes, leave it; "
+                                   f"the reproducer treats that failure as expected. Fix the source code only.")
+                        self.detailed_log.log_tool_call(c["name"], c["args"], refused)
+                        msgs.append(ToolMessage(f"OBSERVATION:\n{refused}", tool_call_id=c["id"]))
+                        continue
                     if (c["name"] == self.share_findings.name and self._has_made_edits
                             and isinstance(c["args"], dict) and c["args"].get("finding_type") == "patch_generated"):
                         blocked = self._precheck_patch_share()
@@ -606,6 +669,7 @@ class PatchEditorAgent:
                                     if wait_result:
                                         break
 
+                                self._record_round(unified_diff, wait_result, wait_start)
                                 if wait_result == "passed":
                                     self._validation_passed = True
                                     self.logger.info("[PatchEditor] Validation PASSED — exiting")
@@ -642,7 +706,7 @@ class PatchEditorAgent:
                     # REAL-TIME CONTEXT SHARING: Update shared context after relevant tool calls
                     self._share_tool_findings(c["name"], c["args"], out)
 
-                    msgs.append(ToolMessage(f"OBSERVATION:\n{out}", tool_call_id=c["id"]))
+                    msgs.append(ToolMessage(f"OBSERVATION:\n{clip_observation(out)}", tool_call_id=c["id"]))
                 except Exception as e:
                     error_msg = f"Tool error: {str(e)}"
                     self.logger.error(error_msg)
@@ -882,10 +946,18 @@ class PatchEditorAgent:
                 # Check cost limit
                 if self.detailed_log.should_stop():
                     self.logger.warning(f"Cost limit exceeded at step {step}, stopping early")
-                    # Submit whatever patch exists rather than returning empty
+                    # Submit the best-validated round if the current tree never validated better
                     unified_diff = self._generate_unified_diff() if self._has_made_edits else None
+                    # Only a round that actually PASSED validation may replace the current tree; an
+                    # earlier round that merely failed less is still a known-bad patch, while the
+                    # latest tree has usually been improved since (run_reproduction) even if unvalidated.
+                    passed_rounds = [r for r in self._rounds if r.get("verdict") == "passed" and r.get("diff")]
+                    if passed_rounds and passed_rounds[-1]["diff"] != unified_diff:
+                        best = passed_rounds[-1]["diff"]
+                        self.logger.info(f"[PatchEditor] Cost limit: submitting the last round that PASSED validation ({len(best)} bytes) instead of the latest unvalidated tree")
+                        unified_diff = best
                     if unified_diff:
-                        self.logger.info(f"[PatchEditor] Submitting last patch on cost limit ({len(unified_diff)} bytes)")
+                        self.logger.info(f"[PatchEditor] Submitting patch on cost limit ({len(unified_diff)} bytes)")
                     self._log_window_stats_on_exit()
                     result = {
                         "patch_editor_modified_file": modified_files if modified_files else ["(cost_limit_exceeded)"],

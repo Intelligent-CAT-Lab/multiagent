@@ -1,5 +1,6 @@
 """Base class for all execution agents (localizer, patch_editor, reproducer)."""
 from __future__ import annotations
+from agent.tools import clip_observation
 import re
 import time
 import logging
@@ -89,6 +90,7 @@ class BaseAgent:
         self.detailed_log = DetailedLogger(
             self.ROLE, instance_id, log_dir=log_dir,
             model_name=model_name, max_cost=max_cost,
+            agent_max_cost=max_cost * getattr(self, "COST_SHARE", 0.0),
         )
         self.logger = logging.getLogger(f"{self.__class__.__name__}.{instance_id}")
 
@@ -261,7 +263,7 @@ class BaseAgent:
                     out = fn.invoke(call["args"])
                     self.detailed_log.log_tool_call(call["name"], call["args"], out)
                     self.logger.info(f"Tool {call['name']} called with {call['args']}")
-                    tool_msgs.append(ToolMessage(f"OBSERVATION:\n{out}", tool_call_id=call["id"]))
+                    tool_msgs.append(ToolMessage(f"OBSERVATION:\n{clip_observation(out)}", tool_call_id=call["id"]))
                     self._on_tool_result(call, out)
                 except Exception as e:
                     error_msg = f"Tool error: {str(e)}"

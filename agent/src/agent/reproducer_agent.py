@@ -16,7 +16,7 @@ from .prompt_loader import get_reproducer_prompt, build_plan_message
 from .tools import (
     make_view_file, make_run_python, make_run_regression_tests,
     make_run_command, make_apply_patch,
-    make_share_findings, make_check_findings,
+    make_share_findings, make_check_findings, clip_observation,
 )
 
 
@@ -79,6 +79,7 @@ class ReproducerAgent:
     - Runs regression tests to ensure patches don't break functionality
     - Validates reproduction via assertions and printed test output
     """
+    COST_SHARE = 0.0  # no per-agent share: validation must not be cut off early; only the instance cap applies (user decision 2026-09-25)
 
     def __init__(
         self,
@@ -140,7 +141,8 @@ class ReproducerAgent:
         with open(self.log_path, "w") as f:
             f.write(f"[ReproducerAgent] {time.ctime()}\n")
 
-        self.detailed_log = DetailedLogger("reproducer", instance_id, log_dir=log_dir, model_name=model_name, max_cost=max_cost)
+        self.detailed_log = DetailedLogger("reproducer", instance_id, log_dir=log_dir, model_name=model_name, max_cost=max_cost,
+                                           agent_max_cost=max_cost * self.COST_SHARE)
         self.logger = logging.getLogger(f"ReproducerAgent.{instance_id}")
 
         # Shared context
@@ -708,16 +710,21 @@ class ReproducerAgent:
                     out = tool_fn.invoke(call["args"])
                     self.detailed_log.log_tool_call(call["name"], call["args"], out)
                     self.logger.info(f"Tool {call['name']} called with {call['args']}")
-                    tool_msgs.append(ToolMessage(f"OBSERVATION:\n{out}", tool_call_id=call["id"]))
+                    tool_msgs.append(ToolMessage(f"OBSERVATION:\n{clip_observation(out)}", tool_call_id=call["id"]))
 
                     # Track validation progress for auto-exit
                     if call["name"] == "apply_patch" and "successfully" in out.lower():
                         self._patch_applied = True
                         self._tests_run_after_patch = False  # reset — need new tests
                         self._findings_shared_after_patch = False
-                    elif call["name"] == "run_python" and self._patch_applied:
-                        self._tests_run_after_patch = True
-                        self._last_reproduction_script = call["args"].get("code", "")
+                    elif call["name"] == "run_python":
+                        code = call["args"].get("code", "") or ""
+                        if self._patch_applied:
+                            self._tests_run_after_patch = True
+                        self._last_reproduction_script = code
+                        if self.message_bus and code.strip():
+                            # the editor can re-run this exact script via run_reproduction()
+                            self.message_bus.post("reproducer", "reproduction_script", {"script": code[:20000]})
                     elif call["name"] == "run_regression_tests" and self._patch_applied:
                         self._tests_run_after_patch = True
                     elif call["name"] == "share_findings":
