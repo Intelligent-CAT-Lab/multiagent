@@ -286,7 +286,11 @@ class ReproducerAgent:
             self.logger.debug(f"[Reproducer] Skipped {len(new_msgs)} non-actionable bus messages")
             return
 
-        lines = [f"[{m['from']}] {m['type']}: {summarize_bus_payload(m['type'], m['data'])}" for m in actionable]
+        from agent import ablation
+        lines = [f"[{m['from']}] {m['type']}: "
+                 + (ablation.render_patch(m['data']) if m['type'] == "patch_generated" and ablation.patch_to_validator()
+                    else summarize_bus_payload(m['type'], m['data']))
+                 for m in actionable]
         injection = HumanMessage(content=f"[UPDATE from other agents]\n" + "\n".join(lines))
         if self.window_manager:
             self.window_manager.add_message(injection)
@@ -445,6 +449,7 @@ class ReproducerAgent:
             trajectory_callback=self._log_trajectory_step,
             context_callback=lambda test, result, output: self.shared_context.add_regression_test_result("before", test, result, output),
             message_bus=self.message_bus,
+            patch_applied_fn=lambda: getattr(self, "_patch_applied", False),
         )
         self.view_file = make_view_file(self.docker_env, max_lines_cap=100, truncate_output=getattr(self, "truncate_view", False))
         self.run_command = make_run_command(
@@ -725,6 +730,11 @@ class ReproducerAgent:
                         if self.message_bus and code.strip():
                             # the editor can re-run this exact script via run_reproduction()
                             self.message_bus.post("reproducer", "reproduction_script", {"script": code[:20000]})
+                    elif call["name"] == "run_command":
+                        cmd = call["args"].get("command", "") or ""
+                        # test files written from the shell (heredoc / redirect) are test source too
+                        if self.message_bus and re.search(r"<<|cat\s*>|\btee\b", cmd) and re.search(r"test|spec|repro", cmd, re.I):
+                            self.message_bus.post("reproducer", "reproduction_script", {"script": cmd[:20000]})
                     elif call["name"] == "run_regression_tests" and self._patch_applied:
                         self._tests_run_after_patch = True
                     elif call["name"] == "share_findings":

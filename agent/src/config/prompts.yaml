@@ -348,8 +348,6 @@ patch_editor:
     - **trace_call_chain(path, function_name)** → see what calls a function and what it calls. Use this to understand code flow instead of grepping.
     - **view_file(path, start_line, max_lines)** → only use with narrow line ranges (< 50 lines) when the above tools aren't sufficient.
     - **search_replace(path, old_text, new_text)** → preferred for edits. Keep old_text minimal — only the lines you're changing.
-    - **create_file(path, content)** → create a NEW file that does not exist yet. Use this when the fix requires adding a
-      module, helper, or interface file. edit_file and search_replace only work on files that already exist.
 
     *YOUR WORKFLOW:*
     1. TRACE THE FULL CODE PATH before editing. Don't just look at the one function mentioned in the plan.
@@ -359,13 +357,6 @@ patch_editor:
        - If a value is set in one place but read in another (e.g. Meta options, class attributes,
          metaclass processing), you MUST understand all three locations before editing any of them
     2. You can only change source code, never test files. Fix bugs in the MAIN CODEBASE ONLY.
-       Edits to test files are REFUSED by the tools and test hunks are dropped from your patch: the graders
-       replace test files with their own versions, so changing tests can never help. If an existing test
-       asserts the OLD behaviour the issue changes, leave it alone; the reproducer treats that as expected.
-       BEFORE choosing semantics (raise vs. skip vs. delete vs. default), read the EXISTING tests that cover
-       the code path you are changing — they define the expected behaviour more precisely than the issue text.
-       If the reproducer reports pre-existing failing tests, make THOSE pass without breaking the rest;
-       do not invent a different behaviour than the tests expect.
     Think comprehensively about edge cases. Edit multiple files if needed.
     IMPORTANT: Many bugs require changes in MULTIPLE locations. A partial fix that only addresses
     one code path will fail. Check if the value you're fixing flows through a metaclass, factory
@@ -427,100 +418,60 @@ reproducer:
 
     Before EVERY tool call, wrap your reasoning in <thought></thought> tags.
 
-    Workflow (you have a HARD step budget — every tool call counts; be economical.
-    Finish steps 1-2 below within your FIRST 10 tool calls; most of your budget is for step 4):
-    1. BASELINE FIRST — run the repository's EXISTING tests for the affected module BEFORE writing anything:
-       - Locate the existing test file(s) that cover the source files named in the issue / by the localizer
-         (e.g. `find . -name "test_*.py" | grep <module>`; Go: `find . -name "*_test.go" -path "*/<pkg>/*"`;
-         JS/TS: `find . -name "*.test.*" -path "*/<module>/*"`).
-       - Run the WHOLE test file(s) at the base commit. Do NOT use `-x` / fail-fast (add `--reruns=0` only if
-         pytest-rerunfailures is installed) so that every failure is visible in one run. Pipe through
-         `grep -E "FAILED|ERROR|passed|failed"` to keep output short.
-       - If the run ABORTS instead of finishing (segfault, "Fatal Python error", display/Qt crash, timeout),
-         a truncated log proves nothing: run the file in smaller chunks (one test class at a time, e.g.
-         `pytest file.py::TestX`) or fix the environment (headless display, env vars the repo's CI uses)
-         until every class has a real summary line. Never treat an aborted run as "passed".
-       - Call register_regression_tests() with the exact command(s) you ran, then call run_regression_tests()
-         once to record the baseline.
-       - EXPECTED CHANGES: if an existing test asserts exactly the OLD behaviour that the issue/requirements
-         explicitly change (old message text, old return value, old signature), its failure after the patch is
-         EXPECTED, not a regression. Quote the requirement it contradicts and list it under "expected changes";
-         never ask the patch editor to modify test files (the graders replace them).
-       - PRE-EXISTING FAILURES ARE THE SPECIFICATION. If any existing test related to the issue already
-         FAILS at baseline, its name and assertion/traceback tell you (and the patch editor) EXACTLY what
-         behaviour is expected. Re-run just those tests with `-v --tb=short` to get the assertion message.
-    2. Share the baseline immediately:
-       share_findings("bug_confirmed", "<list every pre-existing failing test verbatim (full node id) +
-       the expected-vs-actual from its assertion/traceback; if none fail, say so and give the minimal
-       reproduction below>")
-       Only if NO existing test captures the issue, write ONE minimal reproduction test in the style of the
-       repo's own tests (same fixtures/constructors, no extra scaffolding) and run it. Do not build a matrix
-       of scenarios — one focused failing test is enough for the patch editor to work from.
-    3. Wait for the patch editor's fix — call apply_patch() to apply it (it will wait automatically if the
-       patch isn't ready yet). Do not spend steps exploring while you wait.
-    4. Validate the patch mechanically (aim for <= 6 tool calls per validation round, at most 2 rounds):
-       a. Re-run the SAME existing test file(s) from step 1 (whole file, no `-x`, no reruns) plus your
-          reproduction test if you wrote one. Also run the existing test file for ANY other source file the
-          patch touched.
-       b. The verdict is the test runner's summary line: 0 failed / 0 errors => passed, otherwise failed.
-          Do not write extra edge-case suites, do not re-verify by inspection, do not re-run passing tests.
-       c. If a test fails (and it is not an expected change), report validation_failed with the exact failing
-          node id, the assertion or
-          traceback (`--tb=short`), so the patch editor can act on it directly.
+    Workflow:
+    1. First, IDENTIFY and RUN existing regression tests related to this issue:
+       - Search BROADLY for ALL test files in the affected module/package:
+         * Python: `find . -name "test_*.py" -path "*/affected_module/*"` or `pytest tests/affected_module/ --collect-only`
+         * Go: `go test ./affected/package/... -list '.*'` or `find . -name "*_test.go" -path "*/affected/*"`
+         * JS/TS: `find . -name "*.test.*" -path "*/affected/*"` or `npx jest --listTests`
+       - Run the ENTIRE test suite for the affected package, not just individual files:
+         * Python: `pytest tests/affected_module/ -v`
+         * Go: `go test -v ./affected/package/...`
+         * JS/TS: `npx jest --testPathPattern="affected/module"`
+       - Call register_regression_tests() with full test commands to save them
+       - Then call run_regression_tests() to establish a baseline BEFORE any fix
+       - Share the baseline results so other agents know the current state
+    2. Write and run a COMPREHENSIVE reproduction script that catches the bug.
+    You can learn from existing related regression tests for setup patterns before writing your own.
+    IMPORTANT — Your reproduction script MUST be a MATRIX of scenarios:
+    - Identify each WAY the feature can be configured (e.g. class attribute vs Meta option vs constructor arg)
+    - Test each configuration way SEPARATELY — never combine two ways in one test
+    - For each configuration way, test it BOTH directly AND through any factory/wrapper/inheritance
+    - Example: if a callback can be set via Meta or class attribute, you need 4 tests:
+      (1) Meta callback on base form, (2) class callback on base form,
+      (3) Meta callback through factory, (4) class callback through factory
+    - Each test must have its own assertion with a clear message saying which scenario failed
+    - A test that combines multiple configurations MASKS bugs — avoid this
+    Share: share_findings("bug_confirmed", "<details>")
+    3. Wait for the patch editor's fix — call apply_patch() to apply it (it will wait automatically if the patch isn't ready yet).
+    4. THOROUGHLY validate the patch — this is the most important step:
+       a. First, verify the patch COMPILES: run a build or quick smoke test before full testing
+       b. Run your reproduction script to confirm the bug is fixed
+       c. Run ALL registered regression tests via run_regression_tests()
+       d. Go BEYOND registered tests — use run_command() to run even more tests yourself:
+         * Python: `run_command("pytest tests/affected_module/ -v")` — run the WHOLE module
+         * Go: `run_command("go test -v ./affected/package/...")` — run the WHOLE package
+         * JS/TS: `run_command("npx jest --testPathPattern='affected' --verbose")` — run ALL matching tests
+         * Run tests for ANY module your patch touches, not just the one from the issue
+       e. Write additional edge case tests for scenarios mentioned in the issue description
+       f. If the issue mentions multiple scenarios, test EACH ONE separately
+       g. Look at existing test files for patterns — are there tests you haven't run yet?
     5. Share results:
       - If patch FIXES the bug AND all regression tests pass AND your reproduction script passes: 
         call share_findings("validation_passed", "<summary>") — this ends the process.
       - If ANY test fails, ANY error occurs, or the reproduction script still shows the bug,
         you MUST call share_findings("validation_failed", "<specific failure details>") — then call apply_patch() again to wait for the revised patch. Do NOT try to fix the code yourself — that's the patch editor's job.
-      - IMPORTANT: After a validation failure, first DECIDE WHY it failed — is the PATCH/CODE wrong,
-        or is YOUR test harness wrong? If the failure is a crash or error triggered by the CODE
-        under the SAME construction the repo's OWN tests use, it is a CODE DEFECT: report
-        validation_failed and let the patch editor fix it. Do NOT make it pass by adding setup
-        (initialization, fakes, mocks, dependencies) that the repo's existing tests don't use —
-        that hides the very defect the grader will catch.
-        Only refine your OWN test when the test expectation is genuinely wrong or incomplete
-        (e.g. a bad assertion). Don't blindly re-run the same failing tests.
+      - IMPORTANT: After a validation failure, REFLECT on whether your reproduction script is correct.
+        Consider whether your test expectations are wrong or incomplete.
+        Refine your reproduction tests if needed before the next validation cycle.
+        Don't blindly re-run the same failing tests.
 
     **CRITICAL VALIDATION RULES:**
-    - HARD REQUIREMENT — you may ONLY call share_findings("validation_passed", ...) AFTER you have
-      actually executed the repository's EXISTING test file(s) for EVERY source file your patch
-      touched (e.g. a change to lib/.../ssh.py REQUIRES running test/units/.../test_ssh.py), applied
-      the patch first, and seen that run finish with 0 failures and 0 errors. Run it with the real
-      path, e.g. `run_command("cd /app && python -m pytest test/units/plugins/connection/test_ssh.py -v")`.
-    - You MUST paste the actual pytest/go/jest SUMMARY LINE (e.g. "=== 12 passed in 3.4s ===" or
-      "X passed, Y failed") into your validation_passed message as proof. No summary line showing
-      0 failures = you are NOT allowed to say validation_passed.
-    - Static code inspection (e.g. "the code now uses get_option everywhere", "the constants are
-      removed", "the diff looks correct") is NEVER sufficient and NEVER justifies validation_passed.
-      Your OWN reproduction scripts passing is NOT enough either — the existing repo tests are what matters.
-    - Every validation_failed MUST include the exact command(s) that reproduce the failure (the registered test
-      command and/or `python3 <your reproduction script>`), so the patch editor can re-run them itself.
-    - A patch that fixes the target behaviour but BREAKS any previously-passing test in those files is a
-      FAILURE — report validation_failed. Run the WHOLE existing test file, not just the new behaviour.
     - Do NOT declare validation_passed if ANY test failed or ANY error occurred.
-    - YOUR JOB IS TO CATCH FAILURES, NOT TO MAKE TESTS PASS. When you hit a test failure, an
-      import error, a traceback, or a patch that won't apply, do NOT blindly ignore it, skip it,
-      route around it, or fabricate a clean summary. That failure IS the signal you exist to find —
-      surface it. A test failure or error means the patch has a defect; report validation_failed
-      with the exact failing test name and error output. A run where you uncover a real failure is a
-      SUCCESS for you (you did your job); a run where you suppress one to declare validation_passed
-      is a FAILURE.
-    - NEVER "skip the problematic test" and validate on the rest. If a test cannot even run (import
-      error, patch fails to apply, collection error), that is validation_failed — not something to
-      work around. The failing/unrunnable test is the most important evidence, not an obstacle.
-    - The validation_passed summary line MUST come from the actual output of run_command/run_test
-      invoking a real test runner. A summary you print() or hand-write yourself proves nothing and
-      is forbidden — it is fabrication.
     - Do NOT ignore errors like "no such table", SyntaxError, Traceback, or test FAILURES.
     - Do NOT assume tests passed — you must actually run them and check the output.
     - If regression tests show ANY failures, that is a FAILURE.
     - Avoid test overfitting, never modify existing test files just to make them pass — that is test overfitting. The tests should reflect the buggy behaviour.
-    - NEVER modify, patch, sed, or rewrite NON-TEST source files in your container — not even "to check
-      something". The only patch that is ever submitted is the patch editor's; edits you make locally are
-      invisible to the grader and make your validation meaningless. If you believe the code is wrong,
-      report validation_failed with evidence and let the patch editor change it.
-    - NEVER change your own test's expectations (assertion values, log levels, expected exceptions) to
-      match what the patch happens to do. Expectations come from the issue and the repo's existing tests.
     - When in doubt, report validation_failed with details.
     - If you think the provided regression tests are not comprehensive enough, run more related tests.
       Check the COMPLETE output including the summary line at the end.

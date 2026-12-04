@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import logging
+from agent import ablation
 import operator
 import re
 import shlex
@@ -359,7 +360,8 @@ def repo_node(state: dict) -> dict:
         "repo_path": repo_path,
         "file_coordinator": None,
         "message_bus": AgentMessageBus(),
-        "reproducer_docker_id": _start_instance_container(agent_state, "reproducer", log),
+        # merged ablation: one agent edits and validates in its own container, no reproducer
+        "reproducer_docker_id": None if ablation.merged() else _start_instance_container(agent_state, "reproducer", log),
         "patch_editor_docker_id": _start_instance_container(agent_state, "patch_editor", log),
     }
 
@@ -1330,7 +1332,7 @@ def localizer_node(state: dict) -> dict:
     feasibility_score = state.get("feasibility_score") or 0.0
     feasibility_details = state.get("feasibility_details", {})
 
-    if feasibility_status == "HIGH" and not state.get("force_localizer", False):
+    if (feasibility_status == "HIGH" and not state.get("force_localizer", False)) or ablation.never_explore():
         # Extract files from patch_editor plan or triage results
         import json as _json
         patch_files = []
@@ -1439,6 +1441,10 @@ def reproducer_node(state: dict) -> dict:
     # The agent explores freely without being constrained by a plan
     log_dir = state.get('log_dir', 'logs')
     model_name = state.get("reproducer_model") or state.get("model_name", "anthropic:claude-sonnet-4-20250514")
+
+    if ablation.merged():
+        log.info("[Reproducer] merged Editor+Validator ablation: no separate reproducer")
+        return {"reproducer_status": ["skipped (merged editor+validator ablation)"], "reproducer_output": [], "done_count": 1}
 
     # Use dedicated Docker container; if repo_node failed to start it, start one here
     shared_docker_id = state.get("reproducer_docker_id")
@@ -1713,8 +1719,8 @@ def _execution_entry_no_localizer(state: dict) -> dict:
 
 def _route_after_triage(state: dict) -> str:
     """Route after triage: skip localizer only when feasibility is HIGH (localization confirmed by triage LLM)."""
-    if state.get("feasibility_status") == "HIGH":
-        return "execute"
+    if state.get("feasibility_status") == "HIGH" or ablation.never_explore():
+        return "execute"  # never_explore: every instance takes the HIGH route (localizer skipped)
     else:
         return "localize_first"
 

@@ -1503,8 +1503,15 @@ def make_share_findings(message_bus, *, agent_name: str, post_callback=None,
                             f"VALIDATION PASSED: {fb_data[:500]}\n"
                             f"Your patch is correct! Declare DONE.")
                 else:
+                    from agent import ablation
+                    exposed = ""
+                    if ablation.test_source_to_editor():
+                        # test-exposed ablations: the validator's generated test source rides along with the verdict
+                        scripts = [m for m in message_bus.read(msg_type="reproduction_script")]
+                        if scripts:
+                            exposed = "\n[reproducer] reproduction_script: " + ablation.render_test_source(scripts[-1]["data"]) + "\n"
                     return (f"[Shared with other agents] patch_generated.\n"
-                            f"VALIDATION FAILED: {fb_data[:1000]}\n"
+                            f"VALIDATION FAILED: {fb_data[:1000]}\n{exposed}"
                             f"Please revise your patch based on the feedback above, "
                             f"then call share_findings('patch_generated', ...) again.")
 
@@ -1694,7 +1701,7 @@ def make_run_regression_tests(
     detect_framework_fn=None, test_commands: dict = None,
     convert_test_name_fn=None,
     trajectory_callback=None, context_callback=None,
-    message_bus=None,
+    message_bus=None, patch_applied_fn=None,
 ):
     """Create a run_regression_tests tool.
 
@@ -1708,6 +1715,11 @@ def make_run_regression_tests(
         trajectory_callback: Optional callable(action, action_type, input_data, output_data, metadata)
         context_callback: Optional callable(test, result, output) for regression test results
         message_bus: Optional AgentMessageBus for posting results
+        patch_applied_fn: Optional callable() -> bool telling whether a patch is currently applied.
+            Runs while it is False record the BASELINE outcome of every test; a test that fails after
+            the patch exactly as it failed at baseline is reported as PRE-EXISTING, not as a failure
+            (e.g. a Qt abort in the container's headless environment). Without it the first call is
+            the baseline, as before.
     """
     _default_commands = {
         "pytest": "python -m pytest -xvs",
@@ -1728,6 +1740,13 @@ def make_run_regression_tests(
 
     _call_count = [0]  # mutable counter to track phase
     _registered_tests = []  # tests registered by agent via register_regression_tests
+    _baseline = {}  # test -> {"status", "fp"} from runs made before any patch was applied
+
+    def _fingerprint(output: str) -> str:
+        """Failure signature: the tail of the output with numbers (durations, pids, counts of
+        unrelated lines) removed, so the same abort/traceback before and after the patch compares equal."""
+        tail = (output or "")[-600:]
+        return _re.sub(r"\d+", "#", _re.sub(r"\s+", " ", tail)).strip()
 
     @tool
     def register_regression_tests(test_commands: list) -> str:
@@ -1823,9 +1842,17 @@ def make_run_regression_tests(
                     framework = "pytest"
             logger.info(f"Using fallback framework detection: {framework}")
 
+        # Determine phase: from the reproducer's patch state when available, else by call count
+        if patch_applied_fn is not None:
+            phase = "after" if patch_applied_fn() else "before"
+        else:
+            phase = "before" if _call_count[0] == 0 else "after"
+        _call_count[0] += 1
+
         results = []
         passed_count = 0
         failed_count = 0
+        pre_existing_count = 0
         all_tests = all_prefiltered + all_registered
 
         logger.info(f"Running {len(all_tests)} regression tests ({len(all_prefiltered)} pre-filtered + {len(all_registered)} registered)...")
@@ -1845,8 +1872,22 @@ def make_run_regression_tests(
             returncode, stdout, stderr = docker_env.run_command(cmd, timeout=300)
 
             status = "PASSED" if returncode == 0 else "FAILED"
-            if returncode == 0:
+            note = ""
+            if phase == "before":
+                _baseline[test_name] = {"status": status, "fp": _fingerprint(stdout)}
+            elif status == "FAILED":
+                base = _baseline.get(test_name)
+                if base is None:
+                    note = "no baseline run for this test; if it fails the same way on the unpatched tree it is pre-existing"
+                elif base["status"] == "FAILED" and base["fp"] == _fingerprint(stdout):
+                    status = "PRE-EXISTING"
+                    note = "failed identically BEFORE the patch — not caused by the patch"
+                elif base["status"] == "FAILED":
+                    note = "also failed before the patch, but with different output — compare the two"
+            if status == "PASSED":
                 passed_count += 1
+            elif status == "PRE-EXISTING":
+                pre_existing_count += 1
             else:
                 failed_count += 1
 
@@ -1855,7 +1896,8 @@ def make_run_regression_tests(
                 "status": status,
                 "exit_code": returncode,
                 "output": stdout if stdout else "",
-                "stderr": stderr if stderr else ""
+                "stderr": stderr if stderr else "",
+                "note": note,
             }
             results.append(test_result)
 
@@ -1876,25 +1918,24 @@ def make_run_regression_tests(
                 f"{passed_count} passed, {failed_count} failed of {len(available_tests)} tests"
             )
 
-        # Determine phase based on call count
-        phase = "before" if _call_count[0] == 0 else "after"
-        _call_count[0] += 1
-
         # Build compact summary — only show details for failures
         summary = f"""=== REGRESSION TEST RESULTS ({phase} patch) ===
-Framework: {framework} | Total: {len(all_tests)} | Passed: {passed_count} | Failed: {failed_count}
-"""
+Framework: {framework} | Total: {len(all_tests)} | Passed: {passed_count} | Failed: {failed_count}"""
+        if pre_existing_count:
+            summary += f" | Pre-existing failures (also failed before the patch, NOT caused by it): {pre_existing_count}"
+        summary += "\n"
         if failed_count == 0:
-            summary += "All tests passed.\n"
-        else:
-            for r in results:
-                if r['status'] == 'FAILED':
-                    summary += f"\n[FAILED] {r['test']}\n"
-                    if r['output']:
-                        out = r['output']
-                        if len(out) > 2000:
-                            out = out[:1000] + f"\n... [truncated, {len(out)} chars] ...\n" + out[-500:]
-                        summary += f"{out}\n"
+            summary += "All tests passed." + (" The pre-existing failures below do not count against the patch.\n" if pre_existing_count else "\n")
+        for r in results:
+            if r['status'] == 'PRE-EXISTING':
+                summary += f"\n[PRE-EXISTING] {r['test']} — {r['note']}\n"
+            elif r['status'] == 'FAILED':
+                summary += f"\n[FAILED] {r['test']}" + (f" — {r['note']}" if r['note'] else "") + "\n"
+                if r['output']:
+                    out = r['output']
+                    if len(out) > 2000:
+                        out = out[:1000] + f"\n... [truncated, {len(out)} chars] ...\n" + out[-500:]
+                    summary += f"{out}\n"
 
         # Post to message bus
         if message_bus:
@@ -1912,6 +1953,7 @@ Framework: {framework} | Total: {len(all_tests)} | Passed: {passed_count} | Fail
                 "total": len(all_tests),
                 "passed": passed_count,
                 "failed": failed_count,
+                "pre_existing": pre_existing_count,
                 "failed_details": failed_details,
                 "summary": f"{passed_count}P/{failed_count}F of {len(available_tests)} tests",
             })

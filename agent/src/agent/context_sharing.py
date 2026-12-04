@@ -135,10 +135,15 @@ class AgentMessageBus:
         msgs = self.read(since=since, exclude_from=exclude_from)
         if not msgs:
             return ""
+        from agent import ablation
         lines = []
         for m in msgs:
             data_str = str(m["data"])
-            if m["type"] == "patch_generated" and data_str.startswith("diff --git"):
+            if m["type"] == "patch_generated" and exclude_from == "reproducer" and ablation.patch_to_validator():
+                data_str = ablation.render_patch(data_str)
+            elif m["type"] == "reproduction_script" and exclude_from == "patch_editor" and ablation.test_source_to_editor():
+                data_str = ablation.render_test_source(m["data"])
+            elif m["type"] == "patch_generated" and data_str.startswith("diff --git"):
                 files = [l[len("diff --git a/"):].split(" b/")[0] for l in data_str.splitlines() if l.startswith("diff --git a/")]
                 data_str = f"<unified diff, {len(data_str):,} chars, files: {', '.join(files[:8])}>"
             elif m["type"] == "reproduction_script":

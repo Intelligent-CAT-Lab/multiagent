@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import ast
 import json
 import logging
@@ -76,10 +77,20 @@ def _row_to_instance_dict(row) -> Dict[str, Any]:
     # These are part of the intended task input — without them the agent only
     # sees the vague issue and can't know about required new APIs (e.g. db.mget).
     # Fold them into the problem statement, as the reference harness does.
+    # ICAT_INCLUDE_SPEC=0 drops them (issue text only). The archive (Apr–May 2026) runs DID include them,
+    # as bare "## Requirements" / "## Interface" sections; ICAT_SPEC_FORMAT=archive reproduces that format.
     problem_statement = str(row.get("problem_statement", "") or "")
     requirements = str(row.get("requirements", "") or "").strip()
     interface = str(row.get("interface", "") or "").strip()
     sections = [problem_statement.strip()]
+    if os.environ.get("ICAT_INCLUDE_SPEC", "1") == "0":
+        requirements = interface = ""
+    if os.environ.get("ICAT_SPEC_FORMAT") == "archive":
+        if requirements:
+            sections.append("## Requirements\n" + requirements)
+        if interface:
+            sections.append("## Interface\n" + interface)
+        requirements = interface = ""
     if requirements:
         sections.append(
             "## Requirements\n"

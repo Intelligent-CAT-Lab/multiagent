@@ -365,8 +365,8 @@ def parse_args():
     parser.add_argument(
         "--reproducer-max-steps",
         type=int,
-        default=40,
-        help="Hard cap on reproducer LLM steps (default: 40, the measured v2 configuration)",
+        default=200,
+        help="Hard cap on reproducer LLM steps (default: 200, as in the archive runs)",
     )
     parser.add_argument(
         "--reproducer-prepatch-nudges",

@@ -15,7 +15,9 @@ from .tools import (
     make_edit_file, make_search_replace, make_grep_content,
     make_trace_call_chain,
     make_share_findings, make_check_findings,
+    make_run_python, make_run_command, make_run_regression_tests,
 )
+from . import ablation
 
 _CONTINUE_LOOP = object()
 
@@ -146,6 +148,10 @@ class PatchEditorAgent:
             commit=self.commit,
             problem=self.problem
         ) or ""
+        if ablation.merged():
+            from agent.prompt_loader import get_raw_prompt
+            system_prompt = ablation.merged_system_prompt(system_prompt)
+            initial_message = ablation.merged_initial_message(initial_message, get_raw_prompt("reproducer", "initial_message"))
 
         # Initialize messages with sliding window if enabled
         if self.window_manager:
@@ -261,8 +267,9 @@ class PatchEditorAgent:
 
         self._last_bus_check_time = time.time()
 
-        # Filter out noisy messages, keep everything else
-        actionable = [m for m in new_msgs if m["type"] not in self._SKIP_TYPES]
+        # Filter out noisy messages, keep everything else (test-exposed ablations also show the test source)
+        skip = self._SKIP_TYPES - ({"reproduction_script"} if ablation.test_source_to_editor() else set())
+        actionable = [m for m in new_msgs if m["type"] not in skip]
         if not actionable:
             self.logger.debug(f"[PatchEditor] Skipped {len(new_msgs)} non-actionable bus messages")
             return
@@ -271,7 +278,7 @@ class PatchEditorAgent:
         lines = []
         has_test_failure = False
         for m in actionable:
-            data_str = str(m["data"])
+            data_str = ablation.render_test_source(m["data"]) if m["type"] == "reproduction_script" else str(m["data"])
             lines.append(f"[{m['from']}] {m['type']}: {data_str}")
             # Check validation signals from reproducer
             if m["type"] in ("validation_complete", "validation_passed", "validation_failed") and self._has_made_edits:
@@ -361,7 +368,7 @@ class PatchEditorAgent:
         self.trace_call_chain = make_trace_call_chain(self.docker_env)
         self.share_findings = make_share_findings(
             self.message_bus, agent_name="patch_editor",
-            wait_for_validation=True,
+            wait_for_validation=not ablation.merged(),  # merged ablation: nobody else validates
             docker_env=self.docker_env,
         )
         self.check_findings = make_check_findings(self.message_bus, agent_name="patch_editor")
@@ -371,6 +378,16 @@ class PatchEditorAgent:
         # the reproducer, which must fail the patch on its own evidence.
 
         all_tools = [self.list_dir, self.view_file, self.edit_file, self.create_file, self.search_replace, self.view_symbol, self.view_outline, self.grep_content, self.trace_call_chain, self.share_findings, self.check_findings]
+        self._validation_tools = {}
+        if ablation.merged():
+            # merged Editor+Validator ablation: the reproducer's execution tools, run on this agent's own tree
+            run_python = make_run_python(self.docker_env)
+            run_command = make_run_command(self.docker_env)
+            run_tests, register_tests = make_run_regression_tests(
+                self.docker_env, instance_id=self.instance_id, available_tests=[],
+                patch_applied_fn=lambda: self._has_made_edits)
+            self._validation_tools = {t.name: t for t in (run_python, run_command, run_tests, register_tests)}
+            all_tools += list(self._validation_tools.values())
         self.model_with_tools = enable_anthropic_tool_caching(
             self.model.bind_tools(all_tools), self.model_name
         )
@@ -522,6 +539,7 @@ class PatchEditorAgent:
                 self.trace_call_chain.name: self.trace_call_chain,
                 self.share_findings.name: self.share_findings,
                 self.check_findings.name: self.check_findings,
+                **getattr(self, "_validation_tools", {}),
             }.get(c["name"])
 
             if fn:
@@ -782,7 +800,7 @@ class PatchEditorAgent:
             self.shared_context.set_unified_diff(unified_diff)
             # Share patch with other agents (reproducer will validate it)
             # Skip if _auto_share_diff already posted the same diff
-            if self.message_bus:
+            if self.message_bus and not ablation.merged():
                 if not hasattr(self, '_last_shared_diff') or self._last_shared_diff != unified_diff:
                     self._last_shared_diff = unified_diff
                     self.message_bus.post("patch_editor", "patch_generated", unified_diff)

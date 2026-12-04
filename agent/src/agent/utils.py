@@ -290,9 +290,12 @@ def create_chat_model(model_name: str, **kwargs):
                 "parallel_tool_calls": True,
             }
 
-        # OpenAI GPT-5.4: set reasoning_effort to high
+        # OpenAI GPT-5.4: reasoning_effort defaults to high; ICAT_REASONING_EFFORT overrides it
+        # ("default" = send nothing and let the provider pick, as the archive runs did).
         if "gpt-5.4" in model_name.lower() and "mini" not in model_name.lower() and "nano" not in model_name.lower():
-            chat_kwargs["reasoning_effort"] = "high"
+            effort = os.environ.get("ICAT_REASONING_EFFORT", "high")
+            if effort != "default":
+                chat_kwargs["reasoning_effort"] = effort
 
         # Pass through any extra kwargs
         chat_kwargs.update(kwargs)
